@@ -1032,6 +1032,20 @@ databaseCli.command("info", {
   },
 });
 
+databaseCli.command("create", {
+  description:
+    "Create an empty headless library (Rekordbox-compatible master.db) that needs no desktop Rekordbox.",
+  args: z.object({ path: z.string().describe("New master.db path; refuses to replace a file") }),
+  run(c) {
+    const db = MasterDatabase.createManaged(resolve(c.args.path));
+    try {
+      return { path: db.path, dbDirectory: db.dbDirectory };
+    } finally {
+      db.close();
+    }
+  },
+});
+
 databaseCli.command("table", {
   description: "List rows from any physical table.",
   args: z.object({ table: z.string().describe("Physical table name") }),
