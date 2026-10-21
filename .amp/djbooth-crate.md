@@ -60,6 +60,24 @@ No Spotify API key is needed: write the track list as a provider playlist snapsh
 DJ set links (YouTube/SoundCloud mixes) use the normal `import <set url>` route with the same
 `--db-path`, `DJBOOTH_LIBRARY_ROOT`, and `--reference-ytdlp`.
 
+## Setlist from a mix (YouTube, SoundCloud, Mixcloud, or an audio file)
+
+1. Look for a published tracklist first (1001Tracklists, MixesDB, the video's description and
+   comments). 1001Tracklists usually blocks the orb, so don't spend long there.
+2. Otherwise identify it from the audio. Run in tmux (about 1 minute per 3–4 minutes of audio;
+   rerunning the same command resumes from saved samples):
+
+   ```sh
+   uv run .amp/tools/setlist.py "<set url>" --work /tmp/setlist-<slug>
+   ```
+
+   It prints the setlist and writes `setlist.txt` and `tracklist.json` in the work folder. If it
+   logs "recognizer busy", it is throttled and waits on its own; don't start a second copy.
+3. Reply with the setlist. Explain plainly: a track is listed only when two samples in a row agree;
+   "ID" rows are unidentified stretches (often unreleased music) and "maybe" names are single,
+   unconfirmed matches. Timestamps are approximate (± the printed resolution).
+4. If the owner wants the tracks, import the confirmed ones like any other song request.
+
 ## Answering questions
 
 Use `pnpm --silent rekordbox db search <text> --path ~/djbooth-crate/master.db --format json` and
