@@ -1523,4 +1523,69 @@ describe("Rekordbox direct database planning", () => {
       ),
     ).toThrow("wrong parent/type");
   });
+
+  test("creates and reuses nested DJ set folders when folderName uses ' / ' segments", async () => {
+    const root = await mkdtemp(join(tmpdir(), "tracks-ts-nested-folder-"));
+    const dbPath = join(root, "master.db");
+    const audio = join(root, "track.m4a");
+    try {
+      await writeFile(audio, "fixture");
+      const rekordboxMod = await import("@gakonst/rekordbox");
+      const db = rekordboxMod.MasterDatabase.createManaged(dbPath);
+      db.close();
+      const writable = new rekordboxMod.MasterDatabase({ path: dbPath, readonly: false });
+      try {
+        const plan = (folderName: string, playlistName: string) => ({
+          folderName,
+          playlistName,
+          items: [
+            {
+              key: "track-001:0",
+              entryId: "track-001",
+              entryOrder: 1,
+              variantIndex: 0,
+              mediaPath: audio,
+              measuredDurationSeconds: 180,
+              download: {
+                backend: "local" as const,
+                mediaPath: audio,
+                files: [audio],
+                source: audio,
+                sha256: "0".repeat(64),
+              },
+              metadata: {
+                title: "Forward",
+                artist: "Daphni",
+                comment: "test",
+              },
+            },
+          ],
+        });
+        const first = writeRekordboxPlan(
+          writable as unknown as RekordboxMasterDatabase,
+          rekordboxMod as never,
+          plan("DJ Sets / Ben UFO", "Ben UFO — Dekmantel RADAR (2026-08-01)"),
+        );
+        const second = writeRekordboxPlan(
+          writable as unknown as RekordboxMasterDatabase,
+          rekordboxMod as never,
+          plan("DJ Sets / Four Tet", "Four Tet — Finsbury Park (2026-08-08)"),
+        );
+        writable.commit();
+        const folders = writable.listPlaylists().filter((entry) => entry.type === "folder");
+        const djSets = folders.find((entry) => entry.name === "DJ Sets");
+        const ben = folders.find((entry) => entry.name === "Ben UFO");
+        const fourTet = folders.find((entry) => entry.name === "Four Tet");
+        expect(djSets?.parentId).toBe("root");
+        expect(ben?.parentId).toBe(djSets?.id);
+        expect(fourTet?.parentId).toBe(djSets?.id);
+        expect(first.folderId).toBe(ben?.id);
+        expect(second.folderId).toBe(fourTet?.id);
+      } finally {
+        writable.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -1120,6 +1120,73 @@ function isRekordboxLibrary(value: unknown): value is RekordboxLibrary {
   );
 }
 
+/** Split a nested folder path ("DJ Sets / Ben UFO" or "DJ Sets › Ben UFO") into segments. */
+function folderPathSegments(folderName: string): string[] {
+  const segments = folderName
+    .split(/\s+(?:\/|›)\s+/u)
+    .map((segment) => segment.trim())
+    .filter(Boolean);
+  if (!segments.length) throw new TypeError("Rekordbox playlist folder name cannot be empty");
+  return segments;
+}
+
+function resolveOrCreateFolderPath(
+  db: RekordboxMasterDatabase,
+  rekordbox: RekordboxLibrary,
+  folderName: string,
+): DjmdPlaylist {
+  const segments = folderPathSegments(folderName);
+  if (segments.length === 1) {
+    const folders = db
+      .query(rekordbox.DjmdPlaylist)
+      .where({ Name: segments[0]!, Attribute: rekordbox.PlaylistType.FOLDER })
+      .all();
+    if (folders.length > 1)
+      throw new Error(`Multiple Rekordbox folders named '${folderName}' exist`);
+    return folders[0] ?? db.createPlaylistFolder(segments[0]!);
+  }
+  let parent: DjmdPlaylist | undefined;
+  for (const segment of segments) {
+    const parentId = parent ? parent.ID : "root";
+    const matches = db
+      .query(rekordbox.DjmdPlaylist)
+      .where({ Name: segment, ParentID: parentId, Attribute: rekordbox.PlaylistType.FOLDER })
+      .all();
+    if (matches.length > 1)
+      throw new Error(`Multiple Rekordbox folders named '${segment}' exist under '${parentId}'`);
+    parent = matches[0] ?? db.createPlaylistFolder(segment, parent ? { parent } : undefined);
+  }
+  return parent!;
+}
+
+function verifyFolderPath(
+  db: RekordboxMasterDatabase,
+  rekordbox: RekordboxLibrary,
+  folderId: string,
+  folderName: string,
+): void {
+  const segments = folderPathSegments(folderName);
+  let currentId: string | null = folderId;
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    if (!currentId || currentId === "root")
+      throw new Error(`Rekordbox playlist folder verification failed for '${folderName}'`);
+    const rows: DjmdPlaylist[] = db.query(rekordbox.DjmdPlaylist).where({ ID: currentId }).all();
+    const row = rows[0];
+    if (
+      rows.length !== 1 ||
+      !row ||
+      row.Name !== segments[index] ||
+      row.Attribute !== rekordbox.PlaylistType.FOLDER
+    ) {
+      throw new Error(`Rekordbox playlist folder verification failed for '${folderName}'`);
+    }
+    currentId = row.ParentID ?? null;
+  }
+  if (segments.length > 1 && currentId !== "root") {
+    throw new Error(`Rekordbox playlist folder verification failed for '${folderName}'`);
+  }
+}
+
 /** Apply a validated import plan to an already-open write transaction. */
 export function writeRekordboxPlan(
   db: RekordboxMasterDatabase,
@@ -1132,13 +1199,7 @@ export function writeRekordboxPlan(
   installedAnalysis: RekordboxInstalledAnalysis[];
 } {
   assertReusableMediaItems(plan.items);
-  const folders = db
-    .query(rekordbox.DjmdPlaylist)
-    .where({ Name: plan.folderName, Attribute: rekordbox.PlaylistType.FOLDER })
-    .all();
-  if (folders.length > 1)
-    throw new Error(`Multiple Rekordbox folders named '${plan.folderName}' exist`);
-  const folder = folders[0] ?? db.createPlaylistFolder(plan.folderName);
+  const folder = resolveOrCreateFolderPath(db, rekordbox, plan.folderName);
   const playlists = plan.playlistId
     ? db.query(rekordbox.DjmdPlaylist).where({ ID: plan.playlistId }).all()
     : db
@@ -1413,14 +1474,7 @@ function verifyCommittedImport(
     const foreignKeys = db.selectRawRows("PRAGMA foreign_key_check");
     if (foreignKeys.length)
       throw new Error(`Rekordbox foreign_key_check found ${foreignKeys.length} violation(s)`);
-    const folders = db.query(rekordbox.DjmdPlaylist).where({ ID: folderId }).all();
-    if (
-      folders.length !== 1 ||
-      folders[0]!.Name !== plan.folderName ||
-      folders[0]!.Attribute !== rekordbox.PlaylistType.FOLDER
-    ) {
-      throw new Error(`Rekordbox playlist folder verification failed for '${plan.folderName}'`);
-    }
+    verifyFolderPath(db, rekordbox, folderId, plan.folderName);
     const playlists = db.query(rekordbox.DjmdPlaylist).where({ ID: playlistId }).all();
     if (
       playlists.length !== 1 ||

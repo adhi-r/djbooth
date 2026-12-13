@@ -9,7 +9,10 @@ const directlyRoutableCommands = new Set([
   "link",
   "pairing",
   "playlist",
+  "prep",
   "produce",
+  "profile",
+  "quality",
   "resolve",
   "serve",
   "slsk",
@@ -18,6 +21,8 @@ const directlyRoutableCommands = new Set([
   "status",
   "stems",
   "stop",
+  "sync",
+  "tags",
   "usb",
   "ytdlp-ts",
 ]);
@@ -54,6 +59,21 @@ export async function runDirectDjBoothCommand(argv: string[]): Promise<void> {
       break;
     case "playlist":
       cli.command((await import("./playlist.js")).playlistCli);
+      break;
+    case "prep":
+      cli.command((await import("./prep.js")).prepCli);
+      break;
+    case "profile":
+      cli.command((await import("./profile.js")).profileCli);
+      break;
+    case "quality":
+      cli.command((await import("./quality.js")).qualityCli);
+      break;
+    case "sync":
+      cli.command((await import("./sync.js")).syncCli);
+      break;
+    case "tags":
+      cli.command((await import("./tags.js")).tagsCli);
       break;
     case "produce":
       cli.command((await import("./produce.js")).produceCli);

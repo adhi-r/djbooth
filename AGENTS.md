@@ -53,6 +53,9 @@ import <source> → database rows
 - Lower-level command only for explicit low-level work or diagnosis; missing workflow → add umbrella route.
 - `enrich` is normal idempotent maintenance.
 - `usb` owns history, audio, ANLZ, Device Library, and OneLibrary; `--fresh` only for empty media.
+- Syncing new tracks from a cloud orb to a local Mac library uses `sync serve` (behind an orb
+  portal) and `sync pull` (incremental 8-stream HTTP with on-the-fly SHA-256 verification directly
+  into content-addressed storage), never split tar archives over thread RPC.
 - Incur help/schema/LLM/MCP = runtime truth; no `SKILL.md` or duplicated workflow docs.
 
 # Workspace conventions

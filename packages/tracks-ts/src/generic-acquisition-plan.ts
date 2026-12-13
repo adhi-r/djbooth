@@ -321,13 +321,16 @@ function recordingVariant(
     ...(identity.genre ? { genre: identity.genre } : {}),
     ...(identity.releaseDate ? { releaseDate: identity.releaseDate } : {}),
     ...(identity.durationMs === undefined ? {} : { durationMs: identity.durationMs }),
-    outputPath: canonicalTrackPath(outputDirectory, {
-      title: identity.title,
-      artists: identity.artists,
-      ...(identity.album ? { album: identity.album } : {}),
-      qualifier: suffix,
-      extension,
-    }),
+    outputPath:
+      local && isWithin(outputDirectory, local.path)
+        ? local.path
+        : canonicalTrackPath(outputDirectory, {
+            title: identity.title,
+            artists: identity.artists,
+            ...(identity.album ? { album: identity.album } : {}),
+            qualifier: suffix,
+            extension,
+          }),
     metadata,
     searchQuery: identity.searchQuery,
     ...(preferredCandidate
@@ -556,6 +559,7 @@ async function walkAudioFiles(directory: string): Promise<string[]> {
         if (!entry.isFile() || !ADOPTABLE_AUDIO_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
           return [];
         }
+        if (entry.name.includes("[set-extract-")) return [];
         return [path];
       }),
   );

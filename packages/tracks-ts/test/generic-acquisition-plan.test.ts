@@ -432,4 +432,35 @@ describe("buildAcquisitionPlan", () => {
       }),
     ).resolves.toMatchObject({ failures: [] });
   });
+
+  test("reuses existing library path in place without duplicating and skips set-extract files", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "generic-dedup-"));
+    const outputDirectory = join(directory, "library");
+    const existing = join(
+      outputDirectory,
+      "Artist One",
+      "Existing Album",
+      "Track One [spotify-match-1].m4a",
+    );
+    const setExtract = join(
+      outputDirectory,
+      "Artist Three",
+      "Singles",
+      "Track Three [set-extract-abcdef123456].m4a",
+    );
+    await mkdir(join(outputDirectory, "Artist One", "Existing Album"), { recursive: true });
+    await mkdir(join(outputDirectory, "Artist Three", "Singles"), { recursive: true });
+    await Promise.all([writeFile(existing, "full"), writeFile(setExtract, "clip")]);
+
+    const value = manifest(join(directory, "set.mp3"));
+    // Remove Spotify match on entry 1 to simulate a set tracklist without album/Spotify ID
+    value.entries[0]!.spotify = { status: "unmatched", query: "Artist One Track One" };
+    const plan = await buildAcquisitionPlan(value, { outputDirectory });
+
+    expect(plan.recordings[0]!.variants[0]).toMatchObject({
+      outputPath: existing,
+      localArtifact: { sourcePath: existing, matchedBy: "artist-title" },
+    });
+    expect(plan.recordings[2]!.variants[0]!.localArtifact).toBeUndefined();
+  });
 });

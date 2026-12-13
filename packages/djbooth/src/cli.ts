@@ -24,6 +24,11 @@ import { loadDjBoothEnvironment } from "./environment.js";
 import { produceCli } from "./produce.js";
 import { createDjBoothRoot, DJBOOTH_VERSION } from "./root.js";
 import { cloudCli } from "./cloud.js";
+import { prepCli } from "./prep.js";
+import { profileCli } from "./profile.js";
+import { qualityCli } from "./quality.js";
+import { syncCli } from "./sync.js";
+import { tagsCli } from "./tags.js";
 
 export { DJBOOTH_VERSION } from "./root.js";
 
@@ -40,6 +45,10 @@ export const DJBOOTH_MCP_TOOL_FILTER = {
     "link",
     "replay",
     "playlist_*",
+    "prep",
+    "profile_*",
+    "quality_*",
+    "tags_*",
     "produce_*",
     "status",
     "stems",
@@ -92,6 +101,11 @@ export function createDjBoothCli(): ReturnType<typeof Cli.create> {
   cli.command(importCli);
   cli.command(cloudCli);
   cli.command(playlistCli);
+  cli.command(prepCli);
+  cli.command(profileCli);
+  cli.command(qualityCli);
+  cli.command(syncCli);
+  cli.command(tagsCli);
   cli.command(produceCli);
   cli.command(stemsCli);
   cli.command(linkCli);

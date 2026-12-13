@@ -40,6 +40,9 @@ describe("djbooth CLI", () => {
     expect(canDispatchDirectly(["status", "--format", "json"])).toBe(true);
     expect(canDispatchDirectly(["import", "https://example.com/set"])).toBe(true);
     expect(canDispatchDirectly(["playlist", "list"])).toBe(true);
+    expect(canDispatchDirectly(["prep", "Grab Di Mic"])).toBe(true);
+    expect(canDispatchDirectly(["quality", "eval"])).toBe(true);
+    expect(canDispatchDirectly(["tags", "vocabulary"])).toBe(true);
     expect(canDispatchDirectly(["produce", "transcribe", "input.wav", "output.mid"])).toBe(true);
     expect(canDispatchDirectly(["--help"])).toBe(false);
     expect(canDispatchDirectly(["--mcp"])).toBe(false);
@@ -70,6 +73,15 @@ describe("djbooth CLI", () => {
         "link",
         "playlist create",
         "playlist add",
+        "prep",
+        "quality scan",
+        "quality eval",
+        "quality list",
+        "quality record",
+        "quality upgrade",
+        "tags vocabulary",
+        "tags suggest",
+        "tags find",
         "produce setup",
         "produce transcribe",
         "resolve",
