@@ -1,6 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, posix, resolve } from "node:path";
 
 import { AnlzFile, getAnlzPaths } from "../anlz/index.js";
@@ -8,6 +19,7 @@ import {
   DeviceLibraryPlus,
   type OneLibraryExportTrack,
   writeOneLibraryPlaylist,
+  writeOneLibraryPlaylistsBatch,
 } from "../devicelib-plus/index.js";
 import { DjmdContent, MasterDatabase } from "../masterdb/index.js";
 import { legacyUsbAnalysisPath } from "./anlz-path.js";
@@ -18,6 +30,15 @@ import { importMappedLegacyDeviceHistories } from "./sync.js";
 const EXPORT_PDB = join("PIONEER", "rekordbox", "export.pdb");
 const ONE_LIBRARY_DB = join("PIONEER", "rekordbox", "exportLibrary.db");
 const PLAYLIST_MARKER = ".music-cdj-playlist-sync.json";
+const SPOTLIGHT_OPT_OUT = ".metadata_never_index";
+const DEFAULT_COPY_CONCURRENCY = 6;
+const PUBLISH_CONCURRENCY = 16;
+
+type StagedInstall = {
+  staged: string;
+  target: string;
+  expectedSize: number;
+};
 
 type PlaylistSyncRecord = {
   databasePath: string;
@@ -237,8 +258,11 @@ export async function syncLegacyDevicePlaylist(
     const writer = new LegacyDevicePdbWriter(originalPdb);
     const nextTrackId = Math.max(0, ...original.tracks.map(({ id }) => id)) + 1;
     const stagingRoot = join(targetDirectory, `.music-cdj-playlist-staging-${randomUUID()}`);
+    await ensureSpotlightOptOut(targetDirectory);
     await mkdir(stagingRoot);
-    const stagedInstalls: Array<{ staged: string; target: string }> = [];
+    const localTempRoot = await mkdtemp(join(tmpdir(), "djbooth-usb-"));
+    const stagedInstalls: StagedInstall[] = [];
+    const mediaJobs: Array<() => Promise<void>> = [];
     let bytesCopied = 0;
     let analysisFiles = 0;
     let oneLibraryFolderId: number | undefined;
@@ -333,33 +357,46 @@ export async function syncLegacyDevicePlaylist(
           usbAnalysisPath: usbAnalysisDatPath,
         });
 
-        const stagedAudio = mediaPath(stagingRoot, usbAudioPath);
-        await mkdir(dirname(stagedAudio), { recursive: true });
-        await copyFile(audioPath, stagedAudio);
-        bytesCopied += audio.size;
-        stagedInstalls.push({
-          staged: stagedAudio,
-          target: mediaPath(targetDirectory, usbAudioPath),
-        });
-
-        for (const type of ["DAT", "EXT", "2EX"] as const) {
-          const source = analysis[type];
-          if (!source) continue;
-          const usbAnalysisPath = `${usbAnalysisDirectory}/ANLZ0000.${type}`;
-          const staged = mediaPath(stagingRoot, usbAnalysisPath);
-          await mkdir(dirname(staged), { recursive: true });
-          const file = AnlzFile.parseFile(source);
-          file.setPath(usbAudioPath);
-          file.save(staged);
-          AnlzFile.parseFile(staged);
-          bytesCopied += (await stat(staged)).size;
-          analysisFiles++;
+        mediaJobs.push(async () => {
+          const stagedAudio = mediaPath(stagingRoot, usbAudioPath);
+          await mkdir(dirname(stagedAudio), { recursive: true });
+          await copyFile(audioPath, stagedAudio);
+          bytesCopied += audio.size;
           stagedInstalls.push({
-            staged,
-            target: mediaPath(targetDirectory, usbAnalysisPath),
+            staged: stagedAudio,
+            target: mediaPath(targetDirectory, usbAudioPath),
+            expectedSize: audio.size,
           });
-        }
+          const anlzEntries = (["DAT", "EXT", "2EX"] as const)
+            .map((type) => ({ type, source: analysis[type] }))
+            .filter((entry): entry is { type: "DAT" | "EXT" | "2EX"; source: string } =>
+              Boolean(entry.source),
+            );
+          if (anlzEntries.length) {
+            const firstTarget = mediaPath(
+              stagingRoot,
+              `${usbAnalysisDirectory}/ANLZ0000.${anlzEntries[0]!.type}`,
+            );
+            await mkdir(dirname(firstTarget), { recursive: true });
+            await Promise.all(
+              anlzEntries.map(async ({ type, source }) => {
+                const usbAnalysisPath = `${usbAnalysisDirectory}/ANLZ0000.${type}`;
+                const staged = mediaPath(stagingRoot, usbAnalysisPath);
+                const size = await rewriteAnlzFile(source, usbAudioPath, staged);
+                bytesCopied += size;
+                analysisFiles++;
+                stagedInstalls.push({
+                  staged,
+                  target: mediaPath(targetDirectory, usbAnalysisPath),
+                  expectedSize: size,
+                });
+              }),
+            );
+          }
+        });
       }
+
+      await runBounded(mediaJobs, DEFAULT_COPY_CONCURRENCY, (job) => job());
 
       const usbFolderId = existingFolder?.id ?? writer.createPlaylist(folderName, { folder: true });
       const usbPlaylistId = writer.createPlaylist(summary.name, { parentId: usbFolderId });
@@ -372,17 +409,20 @@ export async function syncLegacyDevicePlaylist(
       await mkdir(dirname(stagedPdb), { recursive: true });
       await writeFile(stagedPdb, nextPdb);
 
-      const stagedOneLibrary = join(stagingRoot, ONE_LIBRARY_DB);
-      await mkdir(dirname(stagedOneLibrary), { recursive: true });
-      if (!options.fresh) await copyFile(oneLibraryPath, stagedOneLibrary);
+      // Build and verify SQLCipher OneLibrary on fast local NVMe temp storage, then stream once to USB.
+      const localOneLibrary = join(localTempRoot, "exportLibrary.db");
+      if (!options.fresh) await copyFile(oneLibraryPath, localOneLibrary);
       const oneLibrary = writeOneLibraryPlaylist({
         create: options.fresh,
         folderName,
         generatedAt: now,
-        path: stagedOneLibrary,
+        path: localOneLibrary,
         playlistName: summary.name,
         tracks: oneLibraryTracks,
       });
+      const stagedOneLibrary = join(stagingRoot, ONE_LIBRARY_DB);
+      await mkdir(dirname(stagedOneLibrary), { recursive: true });
+      await copyFile(localOneLibrary, stagedOneLibrary);
       oneLibraryFolderId = oneLibrary.folderId;
       oneLibraryPlaylistId = oneLibrary.playlistId;
       oneLibraryContentIds = oneLibrary.contentIds;
@@ -391,11 +431,7 @@ export async function syncLegacyDevicePlaylist(
       let oneLibraryPublished = false;
       let pdbPublished = false;
       try {
-        for (const install of stagedInstalls) {
-          await mkdir(dirname(install.target), { recursive: true });
-          await rename(install.staged, install.target);
-          installed.push(install.target);
-        }
+        await publishStagedInstalls(stagedInstalls, installed);
         await mkdir(dirname(oneLibraryPath), { recursive: true });
         await removeOneLibrarySidecars(oneLibraryPath);
         await rename(stagedOneLibrary, oneLibraryPath);
@@ -416,11 +452,8 @@ export async function syncLegacyDevicePlaylist(
           syncedAt: now.toISOString(),
         };
         verifyPriorRecord(inspectLegacyDevicePdb(await readFile(pdbPath)), record);
-        verifyPriorOneLibrary(oneLibraryPath, record);
-        await verifyInstalledMedia(
-          targetDirectory,
-          stagedInstalls.map(({ target }) => target),
-        );
+        verifyPriorOneLibraryBatch(oneLibraryPath, [record]);
+        await verifyInstalledMedia(stagedInstalls);
         await writePlaylistMarker(markerPath, { ...marker, records: [...marker.records, record] });
         return result({
           databasePath,
@@ -444,7 +477,10 @@ export async function syncLegacyDevicePlaylist(
         throw error;
       }
     } finally {
-      await rm(stagingRoot, { force: true, recursive: true });
+      await Promise.all([
+        rm(stagingRoot, { force: true, recursive: true }),
+        rm(localTempRoot, { force: true, recursive: true }),
+      ]);
     }
   } finally {
     database.close();
@@ -463,7 +499,7 @@ export async function syncLegacyDevicePlaylistFolder(
   const now = options.now ?? new Date();
   if (!Number.isFinite(now.getTime())) throw new TypeError("Sync clock is invalid");
   if (!options.folderName.trim()) throw new TypeError("Playlist folder name is required");
-  const copyConcurrency = options.copyConcurrency ?? 4;
+  const copyConcurrency = options.copyConcurrency ?? DEFAULT_COPY_CONCURRENCY;
   if (!Number.isSafeInteger(copyConcurrency) || copyConcurrency < 1 || copyConcurrency > 32)
     throw new RangeError("Playlist-folder copy concurrency must be between 1 and 32");
 
@@ -575,14 +611,21 @@ export async function syncLegacyDevicePlaylistFolder(
       const prior = priorByPlaylistId.get(summary.id);
       if (prior) {
         verifyPriorRecord(original, prior);
-        verifyPriorOneLibrary(oneLibraryPath, prior);
-        if (JSON.stringify(prior.contentIds) !== JSON.stringify(contentIds))
-          throw new Error(
-            `Host playlist '${summary.name}' changed after its scoped USB receipt; rebuild with --fresh`,
-          );
       }
       return { summary, tracks, contentIds, prior };
     });
+    const priorRecords = selected
+      .map(({ prior }) => prior)
+      .filter((prior): prior is PlaylistSyncRecord => Boolean(prior));
+    if (priorRecords.length) {
+      verifyPriorOneLibraryBatch(oneLibraryPath, priorRecords);
+    }
+    for (const { summary, contentIds, prior } of selected) {
+      if (prior && JSON.stringify(prior.contentIds) !== JSON.stringify(contentIds))
+        throw new Error(
+          `Host playlist '${summary.name}' changed after its scoped USB receipt; rebuild with --fresh`,
+        );
+    }
     const pending = selected.filter(({ prior }) => !prior);
     emitPlaylistFolderProgress(options.onProgress, {
       phase: "plan",
@@ -643,8 +686,10 @@ export async function syncLegacyDevicePlaylistFolder(
     }
 
     const stagingRoot = join(targetDirectory, `.music-cdj-playlist-staging-${randomUUID()}`);
+    await ensureSpotlightOptOut(targetDirectory);
     await mkdir(stagingRoot);
-    const stagedInstalls: Array<{ staged: string; target: string }> = [];
+    const localTempRoot = await mkdtemp(join(tmpdir(), "djbooth-usb-"));
+    const stagedInstalls: StagedInstall[] = [];
     const mediaJobs: Array<() => Promise<void>> = [];
     let bytesCopied = 0;
     let analysisFiles = 0;
@@ -664,22 +709,30 @@ export async function syncLegacyDevicePlaylistFolder(
         await copyFile(audioPath, stagedAudio);
         bytesCopied += audioSize;
         audioFiles++;
-        stagedInstalls.push({ staged: stagedAudio, target: targetAudio });
+        stagedInstalls.push({ staged: stagedAudio, target: targetAudio, expectedSize: audioSize });
         const usbAnalysisDirectory = posix.dirname(usbAnalysisPath);
-        for (const type of ["DAT", "EXT", "2EX"] as const) {
-          const source = sourceAnalysis[type];
-          if (!source) continue;
-          const targetPath = `${usbAnalysisDirectory}/ANLZ0000.${type}`;
-          const target = mediaPath(targetDirectory, targetPath);
-          const staged = mediaPath(stagingRoot, targetPath);
-          await mkdir(dirname(staged), { recursive: true });
-          const file = AnlzFile.parseFile(source);
-          file.setPath(usbAudioPath);
-          file.save(staged);
-          AnlzFile.parseFile(staged);
-          bytesCopied += (await stat(staged)).size;
-          analysisFiles++;
-          stagedInstalls.push({ staged, target });
+        const anlzEntries = (["DAT", "EXT", "2EX"] as const)
+          .map((type) => ({ type, source: sourceAnalysis[type] }))
+          .filter((entry): entry is { type: "DAT" | "EXT" | "2EX"; source: string } =>
+            Boolean(entry.source),
+          );
+        if (anlzEntries.length) {
+          const firstStaged = mediaPath(
+            stagingRoot,
+            `${usbAnalysisDirectory}/ANLZ0000.${anlzEntries[0]!.type}`,
+          );
+          await mkdir(dirname(firstStaged), { recursive: true });
+          await Promise.all(
+            anlzEntries.map(async ({ type, source }) => {
+              const targetPath = `${usbAnalysisDirectory}/ANLZ0000.${type}`;
+              const target = mediaPath(targetDirectory, targetPath);
+              const staged = mediaPath(stagingRoot, targetPath);
+              const size = await rewriteAnlzFile(source, usbAudioPath, staged);
+              bytesCopied += size;
+              analysisFiles++;
+              stagedInstalls.push({ staged, target, expectedSize: size });
+            }),
+          );
         }
       });
     };
@@ -773,27 +826,31 @@ export async function syncLegacyDevicePlaylistFolder(
       await mkdir(dirname(stagedPdb), { recursive: true });
       await writeFile(stagedPdb, nextPdb);
 
-      const stagedOneLibrary = join(stagingRoot, ONE_LIBRARY_DB);
-      await mkdir(dirname(stagedOneLibrary), { recursive: true });
-      if (!options.fresh) await copyFile(oneLibraryPath, stagedOneLibrary);
-      let createOneLibrary = options.fresh ?? false;
-      const nextRecords = [...marker.records];
-      for (const [index, item] of prepared.entries()) {
-        emitPlaylistFolderProgress(options.onProgress, {
-          phase: "catalog",
-          current: index,
-          total: prepared.length,
-          message: `Writing OneLibrary playlist '${item.item.summary.name}'`,
-        });
-        const oneLibrary = writeOneLibraryPlaylist({
-          create: createOneLibrary,
+      // Build and verify SQLCipher OneLibrary in ONE batched transaction on fast local NVMe temp storage.
+      emitPlaylistFolderProgress(options.onProgress, {
+        phase: "catalog",
+        current: 0,
+        total: prepared.length,
+        message: `Writing ${String(prepared.length)} OneLibrary playlist(s) in one transaction`,
+      });
+      const localOneLibrary = join(localTempRoot, "exportLibrary.db");
+      if (!options.fresh) await copyFile(oneLibraryPath, localOneLibrary);
+      const oneLibraryResults = writeOneLibraryPlaylistsBatch({
+        create: options.fresh ?? false,
+        generatedAt: now,
+        path: localOneLibrary,
+        playlists: prepared.map((item) => ({
           folderName: options.folderName,
-          generatedAt: now,
-          path: stagedOneLibrary,
           playlistName: item.item.summary.name,
           tracks: item.oneLibraryTracks,
-        });
-        createOneLibrary = false;
+        })),
+      });
+      const stagedOneLibrary = join(stagingRoot, ONE_LIBRARY_DB);
+      await mkdir(dirname(stagedOneLibrary), { recursive: true });
+      await copyFile(localOneLibrary, stagedOneLibrary);
+      const nextRecords = [...marker.records];
+      for (const [index, item] of prepared.entries()) {
+        const oneLibrary = oneLibraryResults[index]!;
         nextRecords.push({
           databasePath,
           playlistId: item.item.summary.id,
@@ -807,13 +864,13 @@ export async function syncLegacyDevicePlaylistFolder(
           oneLibraryContentIds: oneLibrary.contentIds,
           syncedAt: now.toISOString(),
         });
-        emitPlaylistFolderProgress(options.onProgress, {
-          phase: "catalog",
-          current: index + 1,
-          total: prepared.length,
-          message: `Wrote OneLibrary playlist '${item.item.summary.name}'`,
-        });
       }
+      emitPlaylistFolderProgress(options.onProgress, {
+        phase: "catalog",
+        current: prepared.length,
+        total: prepared.length,
+        message: `Wrote ${String(prepared.length)} OneLibrary playlist(s)`,
+      });
       let completedMediaJobs = 0;
       emitPlaylistFolderProgress(options.onProgress, {
         phase: "copy",
@@ -842,11 +899,7 @@ export async function syncLegacyDevicePlaylistFolder(
           total: stagedInstalls.length + 2,
           message: "Publishing staged media and both Rekordbox catalogs",
         });
-        for (const install of stagedInstalls) {
-          await mkdir(dirname(install.target), { recursive: true });
-          await rename(install.staged, install.target);
-          installed.push(install.target);
-        }
+        await publishStagedInstalls(stagedInstalls, installed);
         await mkdir(dirname(oneLibraryPath), { recursive: true });
         await removeOneLibrarySidecars(oneLibraryPath);
         await rename(stagedOneLibrary, oneLibraryPath);
@@ -858,20 +911,19 @@ export async function syncLegacyDevicePlaylistFolder(
           generationId: randomUUID(),
           records: nextRecords,
         };
-        for (const [index, record] of nextRecords.entries()) {
-          verifyPriorRecord(inspectLegacyDevicePdb(await readFile(pdbPath)), record);
-          verifyPriorOneLibrary(oneLibraryPath, record);
-          emitPlaylistFolderProgress(options.onProgress, {
-            phase: "verify",
-            current: index + 1,
-            total: nextRecords.length,
-            message: `Verified playlist '${record.playlistName}'`,
-          });
+        // Read export.pdb ONCE and open SQLCipher exportLibrary.db ONCE for O(1) verification.
+        const publishedPdbInspection = inspectLegacyDevicePdb(await readFile(pdbPath));
+        for (const record of nextRecords) {
+          verifyPriorRecord(publishedPdbInspection, record);
         }
-        await verifyInstalledMedia(
-          targetDirectory,
-          stagedInstalls.map(({ target }) => target),
-        );
+        verifyPriorOneLibraryBatch(oneLibraryPath, nextRecords);
+        emitPlaylistFolderProgress(options.onProgress, {
+          phase: "verify",
+          current: nextRecords.length,
+          total: nextRecords.length,
+          message: `Verified ${String(nextRecords.length)} playlist(s) across both catalogs`,
+        });
+        await verifyInstalledMedia(stagedInstalls);
         await writePlaylistMarker(markerPath, publishedMarker);
         emitPlaylistFolderProgress(options.onProgress, {
           phase: "complete",
@@ -900,7 +952,10 @@ export async function syncLegacyDevicePlaylistFolder(
         throw error;
       }
     } finally {
-      await rm(stagingRoot, { force: true, recursive: true });
+      await Promise.all([
+        rm(stagingRoot, { force: true, recursive: true }),
+        rm(localTempRoot, { force: true, recursive: true }),
+      ]);
     }
   } finally {
     database.close();
@@ -1110,18 +1165,20 @@ function verifyAppend(
   playlistId: number,
   trackIds: readonly number[],
 ): void {
+  const afterTracksById = new Map(after.tracks.map((track) => [track.id, track]));
   for (const track of before.tracks) {
-    const current = after.tracks.find(({ id }) => id === track.id);
+    const current = afterTracksById.get(track.id);
     if (!current || JSON.stringify(current) !== JSON.stringify(track))
       throw new Error(`Existing USB track ${String(track.id)} changed during scoped sync`);
   }
+  const afterPlaylistsById = new Map(after.playlists.map((playlist) => [playlist.id, playlist]));
   for (const playlist of before.playlists) {
-    const current = after.playlists.find(({ id }) => id === playlist.id);
+    const current = afterPlaylistsById.get(playlist.id);
     if (!current || JSON.stringify(current) !== JSON.stringify(playlist))
       throw new Error(`Existing USB playlist ${String(playlist.id)} changed during scoped sync`);
   }
-  const folder = after.playlists.find(({ id }) => id === folderId);
-  const playlist = after.playlists.find(({ id }) => id === playlistId);
+  const folder = afterPlaylistsById.get(folderId);
+  const playlist = afterPlaylistsById.get(playlistId);
   if (!folder?.folder) throw new Error("Scoped USB folder was not materialized");
   if (!playlist || playlist.parentId !== folderId || playlist.folder)
     throw new Error("Scoped USB playlist was not materialized under its folder");
@@ -1142,26 +1199,40 @@ function verifyPriorRecord(
 }
 
 function verifyPriorOneLibrary(path: string, record: PlaylistSyncRecord): void {
-  if (!record.oneLibraryFolderId || !record.oneLibraryPlaylistId || !record.oneLibraryContentIds)
-    throw new Error(
-      `USB sync receipt for '${record.playlistName}' predates OneLibrary; rebuild the stick with --fresh`,
-    );
-  const database = new DeviceLibraryPlus(path);
+  verifyPriorOneLibraryBatch(path, [record]);
+}
+
+function verifyPriorOneLibraryBatch(
+  path: string,
+  records: ReadonlyArray<PlaylistSyncRecord>,
+): void {
+  if (!records.length) return;
+  for (const record of records) {
+    if (!record.oneLibraryFolderId || !record.oneLibraryPlaylistId || !record.oneLibraryContentIds)
+      throw new Error(
+        `USB sync receipt for '${record.playlistName}' predates OneLibrary; rebuild the stick with --fresh`,
+      );
+  }
+  const database = new DeviceLibraryPlus(path, { readonly: true });
   try {
-    const rows = database.executeSql<{ content_id: number }>(
-      `SELECT pc.content_id
-       FROM playlist_content pc
-       JOIN playlist p ON p.playlist_id = pc.playlist_id
-       WHERE p.playlist_id = ? AND p.playlist_id_parent = ?
-       ORDER BY pc.sequenceNo`,
-      [record.oneLibraryPlaylistId, record.oneLibraryFolderId],
-    );
-    if (
-      !Array.isArray(rows) ||
-      JSON.stringify(rows.map(({ content_id }) => content_id)) !==
-        JSON.stringify(record.oneLibraryContentIds)
-    )
-      throw new Error(`USB sync receipt for '${record.playlistName}' no longer matches OneLibrary`);
+    for (const record of records) {
+      const rows = database.executeSql<{ content_id: number }>(
+        `SELECT pc.content_id
+         FROM playlist_content pc
+         JOIN playlist p ON p.playlist_id = pc.playlist_id
+         WHERE p.playlist_id = ? AND p.playlist_id_parent = ?
+         ORDER BY pc.sequenceNo`,
+        [record.oneLibraryPlaylistId, record.oneLibraryFolderId],
+      );
+      if (
+        !Array.isArray(rows) ||
+        JSON.stringify(rows.map(({ content_id }) => content_id)) !==
+          JSON.stringify(record.oneLibraryContentIds)
+      )
+        throw new Error(
+          `USB sync receipt for '${record.playlistName}' no longer matches OneLibrary`,
+        );
+    }
   } finally {
     database.close();
   }
@@ -1245,19 +1316,64 @@ function resolveFileType(value: number | null, filename: string): number {
   return fileType;
 }
 
-async function verifyInstalledMedia(
-  targetDirectory: string,
-  paths: readonly string[],
-): Promise<void> {
-  for (const path of paths) {
-    const installed = await stat(path);
-    if (!installed.isFile()) throw new Error(`USB publication did not install '${path}'`);
-    if (!/\/ANLZ\d{4}\.(?:DAT|EXT|2EX)$/u.test(path)) continue;
-    const analysis = AnlzFile.parseFile(path);
-    const audioPath = requiredString(analysis.get("PPTH"), `ANLZ '${path}' PPTH`);
-    const audio = await stat(mediaPath(targetDirectory, audioPath));
-    if (!audio.isFile()) throw new Error(`ANLZ '${path}' points to missing audio '${audioPath}'`);
+/**
+ * Rewrite an ANLZ file's PPTH tag and validate the rebuilt buffer in RAM before writing once
+ * asynchronously, eliminating synchronous fs blocking and redundant USB read-back parses.
+ */
+async function rewriteAnlzFile(
+  source: string,
+  usbAudioPath: string,
+  destination: string,
+): Promise<number> {
+  const raw = await readFile(source);
+  const file = AnlzFile.parse(raw);
+  file.setPath(usbAudioPath);
+  const rebuilt = file.build();
+  const verified = AnlzFile.parse(rebuilt);
+  const writtenPath = requiredString(verified.get("PPTH"), `Rebuilt ANLZ '${destination}' PPTH`);
+  if (writtenPath !== usbAudioPath) throw new Error(`Rebuilt ANLZ '${destination}' PPTH mismatch`);
+  await writeFile(destination, rebuilt);
+  return rebuilt.length;
+}
+
+/**
+ * Prevent macOS Spotlight (`mds_stores`) from indexing temporary USB staging directories and
+ * holding open file descriptors that stall `diskutil eject`.
+ */
+async function ensureSpotlightOptOut(targetDirectory: string): Promise<void> {
+  try {
+    await writeFile(join(targetDirectory, SPOTLIGHT_OPT_OUT), "", { flag: "wx" });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EEXIST") {
+      // Non-fatal on read-only/restricted filesystems; subsequent staging surfaces real errors.
+    }
   }
+}
+
+async function publishStagedInstalls(
+  stagedInstalls: ReadonlyArray<StagedInstall>,
+  installed: string[],
+): Promise<void> {
+  const uniqueParents = [...new Set(stagedInstalls.map(({ target }) => dirname(target)))];
+  await runBounded(uniqueParents, PUBLISH_CONCURRENCY, async (parent) => {
+    await mkdir(parent, { recursive: true });
+  });
+  await runBounded(stagedInstalls, PUBLISH_CONCURRENCY, async (install) => {
+    await rename(install.staged, install.target);
+    installed.push(install.target);
+  });
+}
+
+async function verifyInstalledMedia(installs: ReadonlyArray<StagedInstall>): Promise<void> {
+  await runBounded(installs, PUBLISH_CONCURRENCY, async ({ target, expectedSize }) => {
+    const installed = await stat(target);
+    if (!installed.isFile()) throw new Error(`USB publication did not install '${target}'`);
+    if (installed.size !== expectedSize)
+      throw new Error(
+        `USB publication size mismatch for '${target}': expected ${String(expectedSize)}, got ${String(installed.size)}`,
+      );
+  });
 }
 
 async function restorePublishedFile(path: string, original: Uint8Array | undefined): Promise<void> {

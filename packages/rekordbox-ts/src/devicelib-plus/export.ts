@@ -164,16 +164,60 @@ export type WriteOneLibraryPlaylistResult = {
   playlists: number;
 };
 
+/** One playlist entry inside a batched encrypted OneLibrary write. */
+export type OneLibraryPlaylistBatchEntry = {
+  folderName: string;
+  playlistName: string;
+  tracks: ReadonlyArray<OneLibraryExportTrack>;
+};
+
+/** Options for creating or appending multiple playlists in one encrypted OneLibrary transaction. */
+export type WriteOneLibraryPlaylistsBatchOptions = {
+  path: string;
+  playlists: ReadonlyArray<OneLibraryPlaylistBatchEntry>;
+  create?: boolean;
+  key?: string;
+  unlock?: boolean;
+  generatedAt?: Date;
+};
+
 /** Create or append one ordered playlist in a USB OneLibrary database. */
 export function writeOneLibraryPlaylist(
   options: WriteOneLibraryPlaylistOptions,
 ): WriteOneLibraryPlaylistResult {
+  const [result] = writeOneLibraryPlaylistsBatch({
+    path: options.path,
+    playlists: [
+      {
+        folderName: options.folderName,
+        playlistName: options.playlistName,
+        tracks: options.tracks,
+      },
+    ],
+    ...(options.create !== undefined ? { create: options.create } : {}),
+    ...(options.key !== undefined ? { key: options.key } : {}),
+    ...(options.unlock !== undefined ? { unlock: options.unlock } : {}),
+    ...(options.generatedAt !== undefined ? { generatedAt: options.generatedAt } : {}),
+  });
+  return result!;
+}
+
+/**
+ * Create or append multiple ordered playlists in one SQLCipher open + transaction + verification.
+ * Eliminates repeated PBKDF2 key derivations, WAL checkpoints, and full-DB quick_checks on USB.
+ */
+export function writeOneLibraryPlaylistsBatch(
+  options: WriteOneLibraryPlaylistsBatchOptions,
+): WriteOneLibraryPlaylistResult[] {
+  if (!options.playlists.length) return [];
   const create = options.create ?? !existsSync(options.path);
   if (create && existsSync(options.path))
     throw new Error(`OneLibrary database '${options.path}' already exists`);
   if (!create && !existsSync(options.path))
     throw new Error(`OneLibrary database '${options.path}' does not exist`);
-  if (!options.tracks.length) throw new TypeError("OneLibrary playlist must contain tracks");
+  for (const entry of options.playlists) {
+    if (!entry.tracks.length) throw new TypeError("OneLibrary playlist must contain tracks");
+  }
   const generatedAt = options.generatedAt ?? new Date();
   if (!Number.isFinite(generatedAt.getTime())) throw new TypeError("OneLibrary clock is invalid");
 
@@ -185,17 +229,27 @@ export function writeOneLibraryPlaylist(
     database.pragma(`key='${key.replaceAll("'", "''")}'`);
   }
   database.pragma("foreign_keys=ON");
+  database.pragma("synchronous=NORMAL");
+  database.pragma("temp_store=MEMORY");
   database.prepare("SELECT name FROM sqlite_master LIMIT 1").get();
 
   try {
-    database.transaction(() => {
+    const outputs = database.transaction(() => {
       if (create) initialize(database, generatedAt);
+      return options.playlists.map((entry) =>
+        appendPlaylist(database, {
+          path: options.path,
+          folderName: entry.folderName,
+          playlistName: entry.playlistName,
+          tracks: entry.tracks,
+          generatedAt,
+        }),
+      );
     })();
-    const output = database.transaction(() => appendPlaylist(database, options))();
     database.pragma("wal_checkpoint(TRUNCATE)");
     database.close();
-    verifyOneLibrary(options.path, options, output);
-    return output;
+    verifyOneLibraryBatch(options.path, options, outputs);
+    return outputs;
   } catch (error) {
     if (database.open) database.close();
     throw error;
@@ -340,10 +394,10 @@ function insertContent(
   return contentId;
 }
 
-function verifyOneLibrary(
+function verifyOneLibraryBatch(
   path: string,
-  options: WriteOneLibraryPlaylistOptions,
-  expected: WriteOneLibraryPlaylistResult,
+  options: Pick<WriteOneLibraryPlaylistsBatchOptions, "key" | "unlock">,
+  expectedList: ReadonlyArray<WriteOneLibraryPlaylistResult>,
 ): void {
   const database = new DeviceLibraryPlus({
     path,
@@ -355,24 +409,26 @@ function verifyOneLibrary(
     const check = database.executeSql<{ quick_check: string }>("PRAGMA quick_check");
     if (!Array.isArray(check) || check[0]?.quick_check !== "ok")
       throw new Error("Generated OneLibrary database failed quick_check");
-    const playlist = database.executeSql<{ count: number }>(
-      `SELECT COUNT(*) AS count FROM playlist p
-       JOIN playlist f ON f.playlist_id = p.playlist_id_parent
-       WHERE f.playlist_id = ? AND p.playlist_id = ? AND f.attribute = 1 AND p.attribute = 0`,
-      [expected.folderId, expected.playlistId],
-    );
-    const membership = database.executeSql<{ content_id: number }>(
-      "SELECT content_id FROM playlist_content WHERE playlist_id = ? ORDER BY sequenceNo",
-      [expected.playlistId],
-    );
-    if (!Array.isArray(playlist) || playlist[0]?.count !== 1)
-      throw new Error("Generated OneLibrary playlist hierarchy failed verification");
-    if (
-      !Array.isArray(membership) ||
-      JSON.stringify(membership.map(({ content_id }) => content_id)) !==
-        JSON.stringify(expected.contentIds)
-    )
-      throw new Error("Generated OneLibrary playlist order failed verification");
+    for (const expected of expectedList) {
+      const playlist = database.executeSql<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM playlist p
+         JOIN playlist f ON f.playlist_id = p.playlist_id_parent
+         WHERE f.playlist_id = ? AND p.playlist_id = ? AND f.attribute = 1 AND p.attribute = 0`,
+        [expected.folderId, expected.playlistId],
+      );
+      const membership = database.executeSql<{ content_id: number }>(
+        "SELECT content_id FROM playlist_content WHERE playlist_id = ? ORDER BY sequenceNo",
+        [expected.playlistId],
+      );
+      if (!Array.isArray(playlist) || playlist[0]?.count !== 1)
+        throw new Error("Generated OneLibrary playlist hierarchy failed verification");
+      if (
+        !Array.isArray(membership) ||
+        JSON.stringify(membership.map(({ content_id }) => content_id)) !==
+          JSON.stringify(expected.contentIds)
+      )
+        throw new Error("Generated OneLibrary playlist order failed verification");
+    }
   } finally {
     database.close();
   }

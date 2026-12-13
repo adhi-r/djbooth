@@ -948,7 +948,7 @@ export class AnlzFile {
   /** Rebuild the complete file and update the declared file length. */
   build(): Buffer {
     const tags = this.tags.map((tag) => tag.build());
-    const lenFile = this.updateLength();
+    const lenFile = this.fileHeader.lenHeader + tags.reduce((sum, tag) => sum + tag.length, 0);
     const header = Buffer.from(this.headerData);
     header.writeUInt32BE(lenFile, 8);
     this.fileHeader.lenFile = lenFile;
