@@ -267,6 +267,201 @@ describe("acquisition primitives", () => {
     expect(results[0]!.score - results[1]!.score).toBeLessThanOrEqual(0.1);
   });
 
+  test("rejects non-canonical mashups, flips, snippets, 30s previews, and duration mismatches below 0.78", () => {
+    const cases = [
+      {
+        name: "Lahaina Noon Stevie Wonder mashup (even without target duration)",
+        target: { title: "Lahaina Noon", artists: ["Four Tet"] },
+        bad: {
+          id: "mashup",
+          source: "https://soundcloud.com/ruydan/islln",
+          title: "Isn't She Lovely (four tet -  Lahaina Noon)",
+          durationSeconds: 199,
+        },
+        good: {
+          id: "canon",
+          source:
+            "slsk://download?username=peer&filename=Four+Tet+-+Anna+Painting+-+02+-+Lahaina+Noon.flac",
+          title: "Lahaina Noon",
+          artist: "Four Tet",
+          durationSeconds: 375,
+        },
+      },
+      {
+        name: "Lahaina Noon wrong duration against official 375s",
+        target: { title: "Lahaina Noon", artists: ["Four Tet"], durationSeconds: 375 },
+        bad: {
+          id: "short-mash",
+          source: "https://soundcloud.com/ruydan/islln",
+          title: "Four Tet - Lahaina Noon",
+          durationSeconds: 199,
+        },
+        good: {
+          id: "canon",
+          source: "https://soundcloud.com/four-tet/lahaina-noon",
+          title: "Four Tet - Lahaina Noon",
+          durationSeconds: 375,
+        },
+      },
+      {
+        name: "wrong artist and extra words (Darrick Borne vs borne - Can I)",
+        target: { title: "Can I", artists: ["borne"] },
+        bad: {
+          id: "wrong-song",
+          source: "https://soundcloud.com/user-882448602/darrick-borne-can-i-get-a",
+          title: "DARRICK BORNE CAN I GET A OUTLAW",
+          durationSeconds: 465,
+        },
+        good: {
+          id: "canon",
+          source: "https://soundcloud.com/nightmoderecs/cani",
+          title: "borne - Can I",
+          uploader: "NIGHTMODE",
+          durationSeconds: 151,
+        },
+      },
+      {
+        name: "short title inside edit of another track (Kelbin - If vs Overmono - If U Ever)",
+        target: { title: "If", artists: ["Kelbin"] },
+        bad: {
+          id: "wrong-edit",
+          source:
+            "slsk://download?username=u&filename=Kelbin+-+04+Overmono+-+If+U+Ever+(Kelbin+edit).flac",
+          title: "KELBIN ONLINE VOL.2 - 04 Overmono - If U Ever (Kelbin edit)",
+          artist: "Kelbin",
+          durationSeconds: 291,
+        },
+        good: {
+          id: "canon",
+          source: "slsk://download?username=u&filename=Music%5CKelbin+-+Efyl%5CIf.wav",
+          title: "If",
+          artist: "Kelbin",
+          durationSeconds: 84,
+        },
+      },
+      {
+        name: "bootleg flip (MELVV Flip)",
+        target: { title: "4T Recordings", artists: ["Four Tet"] },
+        bad: {
+          id: "flip",
+          source: "https://www.youtube.com/watch?v=15SeXk6gQ5E",
+          title: "MELVV MONDAYS - Four Tet - 4T Recordings (MELVV Flip)",
+          durationSeconds: 108,
+        },
+        good: {
+          id: "canon",
+          source:
+            "slsk://download?username=u&filename=Four+Tet+-+Sixteen+Oceans+-+14+-+4T+Recordings.flac",
+          title: "Four Tet - 4T Recordings",
+          durationSeconds: 197,
+        },
+      },
+      {
+        name: "mashup with x separator and extreme length (925 x Arrival mix)",
+        target: {
+          title: "925 (Four Tet Remix)",
+          artists: ["Chris Lake", "Sammy Virji", "RoRo"],
+          durationSeconds: 225,
+        },
+        bad: {
+          id: "kream-mash",
+          source: "https://www.youtube.com/watch?v=j6XPi9kXLxQ",
+          title:
+            "925- Four Tet remix x Arrival mix (Sammy Virji, Chris Lake, RoRo, Four Tet x KREAM)",
+          durationSeconds: 825,
+        },
+        good: {
+          id: "canon",
+          source: "https://soundcloud.com/sammyvirji/925-four-tet-remix",
+          title: "925 (Four Tet Remix)",
+          artist: "Sammy Virji, Chris Lake, RoRo",
+          durationSeconds: 225,
+        },
+      },
+      {
+        name: "30-second SoundCloud Go+ preview",
+        target: { title: "SOLE (Floating Points Version)", artists: ["Turnstile"] },
+        bad: {
+          id: "preview-30s",
+          source: "https://soundcloud.com/turnstileofficial/sole-floating-points-version",
+          title: "SOLE: FLOATING POINTS VERSION",
+          uploader: "Turnstile",
+          durationSeconds: 30,
+        },
+        good: {
+          id: "canon",
+          source:
+            "slsk://download?username=u&filename=Turnstile+-+SOLE+-+FLOATING+POINTS+VERSION.flac",
+          title: "SOLE (Floating Points Version)",
+          artist: "Turnstile",
+          durationSeconds: 455,
+        },
+      },
+      {
+        name: "90s snippet, 444 Hz detuned upload, and unexpected instrumental",
+        target: { title: "Too Explicit", artists: ["Fabe"] },
+        bad: {
+          id: "snippet",
+          source:
+            "https://soundcloud.com/moresaltynuts/b1_too-explicit-feat-ronni-snippet-90s-mp3-3",
+          title: "B1_Too Explicit feat. Ronni (Snippet 90s MP3)",
+          artist: "Fabe",
+          durationSeconds: 92,
+        },
+        good: {
+          id: "canon",
+          source: "slsk://download?username=u&filename=Fabe+-+Too+Explicit+(Original+Mix).flac",
+          title: "Fabe - Too Explicit (Original Mix)",
+          durationSeconds: 351,
+        },
+      },
+      {
+        name: "detuned 444 Hz rip",
+        target: { title: "Pax (Four Tet Remix)", artists: ["Chloé Robinson", "DJ ADHD"] },
+        bad: {
+          id: "detuned",
+          source: "https://www.youtube.com/watch?v=BWKMsnk55x8",
+          title: "Chloe Robinson, Dj ADHD - Pax (Four Tet Remix) 444 Hz",
+          durationSeconds: 325,
+        },
+        good: {
+          id: "canon",
+          source: "https://soundcloud.com/new-releases-420/chloe-robinson-pax-four-tet-remix",
+          title: "Chloé Robinson & DJ ADHD - Pax (Four Tet Remix)",
+          durationSeconds: 320,
+        },
+      },
+      {
+        name: "unexpected instrumental when vocal track was requested",
+        target: { title: "Pente Rala", artists: ["Skrillex", "Dismantle", "MC Dricka"] },
+        bad: {
+          id: "inst",
+          source: "https://www.youtube.com/watch?v=g1kvp032MW0",
+          title: "Skrillex, Dismantle & MC Dricka - Pente Rala (Instrumental)",
+          durationSeconds: 220,
+        },
+        good: {
+          id: "canon",
+          source: "https://soundcloud.com/skrillex/pente-rala",
+          title: "Skrillex, Dismantle & MC Dricka - Pente Rala",
+          durationSeconds: 219,
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      const scored = scoreYoutubeCandidates(testCase.target, [testCase.bad, testCase.good]);
+      const badScored = scored.find((c) => c.id === testCase.bad.id)!;
+      const goodScored = scored.find((c) => c.id === testCase.good.id)!;
+      expect(badScored.score, `${testCase.name} (bad score=${badScored.score})`).toBeLessThan(0.78);
+      expect(
+        goodScored.score,
+        `${testCase.name} (good score=${goodScored.score})`,
+      ).toBeGreaterThanOrEqual(0.78);
+      expect(goodScored.score, testCase.name).toBeGreaterThan(badScored.score);
+    }
+  });
+
   test("validates and atomically checkpoints a private manifest", async () => {
     const directory = await mkdtemp(join(tmpdir(), "tracks-acquisition-"));
     const path = join(directory, "manifest.json");

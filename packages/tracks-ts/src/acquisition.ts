@@ -192,17 +192,37 @@ export function scoreYoutubeCandidate(
   const candidateArtists = normalizeMatchText(
     [candidate.artist, candidate.uploader, candidate.title].filter(Boolean).join(" "),
   );
-  const titleScore = textSimilarity(targetTitle, candidateTitle);
-  const artistScore = tokenCoverage(targetArtists, candidateArtists);
+  const targetContext = normalizeMatchText([target.title, ...target.artists].join(" "));
+  const sourcePath = normalizeMatchText(candidateSourcePath(candidate.source));
+  const candidateUploader = normalizeMatchText(candidate.uploader ?? "");
+
+  const titleScore = titleSimilarity(targetTitle, targetArtists, candidate.title, candidateTitle);
+  const artistScore = scoreArtistMatch(targetArtists, candidate.artist, candidateArtists);
   const durationScore = durationSimilarity(target.durationSeconds, candidate.durationSeconds);
   const officialBonus = /(?:topic|official|records?|music)$/iu.test(
     candidate.uploader?.trim() ?? "",
   )
     ? 0.04
     : 0;
-  const unwantedPenalty = unwantedVersionPenalty(targetTitle, candidateTitle);
+  const unwantedPenalty = unwantedVersionPenalty({
+    rawTarget: [target.title, ...target.artists].join(" "),
+    targetContext,
+    targetTitle,
+    targetArtists,
+    rawCandidateTitle: candidate.title,
+    candidateTitle,
+    candidateUploader,
+    sourcePath,
+  });
+  const compilationPenalty = compilationPathPenalty(targetContext, candidateTitle, sourcePath);
+  const durationMismatchPenalty = durationPenalty(
+    target.durationSeconds,
+    candidate.durationSeconds,
+    candidateTitle,
+  );
+  const totalPenalty = Math.min(1, unwantedPenalty + compilationPenalty + durationMismatchPenalty);
   const identityScore = clamp(
-    titleScore * 0.48 + artistScore * 0.25 + durationScore * 0.27 + officialBonus - unwantedPenalty,
+    titleScore * 0.48 + artistScore * 0.25 + durationScore * 0.27 + officialBonus - totalPenalty,
   );
   const qualityScore =
     candidate.sourceQualityScore === undefined ? undefined : clamp(candidate.sourceQualityScore);
@@ -500,17 +520,111 @@ function acquisitionSourceLabel(acquisitionSource: AudioAcquisitionSource): stri
   return "yt-dlp";
 }
 
-function textSimilarity(expected: string, actual: string): number {
-  if (!expected || !actual) return 0;
-  if (expected === actual) return 1;
-  if (actual.includes(expected)) return 0.96;
-  const expectedTokens = new Set(expected.split(" "));
-  const actualTokens = new Set(actual.split(" "));
-  const intersection = [...expectedTokens].filter((token) => actualTokens.has(token)).length;
-  const union = new Set([...expectedTokens, ...actualTokens]).size;
-  const jaccard = union ? intersection / union : 0;
-  const coverage = expectedTokens.size ? intersection / expectedTokens.size : 0;
-  return Math.min(1, jaccard * 0.45 + coverage * 0.55);
+function candidateSourcePath(source?: string): string {
+  if (!source) return "";
+  try {
+    const decoded = decodeURIComponent(source.replace(/\+/gu, " "));
+    const filenameMatch = /(?:^|[?&])filename=([^&]+)/iu.exec(decoded);
+    if (filenameMatch?.[1]) return filenameMatch[1];
+    return decoded;
+  } catch {
+    return source;
+  }
+}
+
+const HARMLESS_TITLE_DECORATORS = [
+  /\bofficial\s+(?:music\s+)?(?:video|visualizer|audio|lyric\s+video)\b/giu,
+  /\b(?:visualizer|audio|premiere|free\s+download|hq|hd|out\s+now|full\s+track|released)\b/giu,
+  /\b(?:original|extended|club)\s+mix\b/giu,
+  /\b(?:19|20)\d{2}\b/gu,
+  /\b\d{2,3}\s*bpm\b/giu,
+];
+
+function stripDecoratorsAndArtists(
+  rawCandidateTitle: string,
+  targetArtists: string,
+  targetTitle: string,
+): string {
+  let cleaned = rawCandidateTitle;
+  // Strip bracketed catalog codes like [NON069], (COR12109), [DOVE2], [2025]
+  cleaned = cleaned.replace(/[[(]\s*[a-z]{1,6}[-_\s]?\d{2,6}[a-z]?\s*[\])]/giu, " ");
+  for (const pattern of HARMLESS_TITLE_DECORATORS) {
+    cleaned = cleaned.replace(pattern, " ");
+  }
+  let normalized = normalizeMatchText(cleaned);
+  // Strip leading track numbers like "01", "02", "0102" when not part of target title
+  const targetTokens = new Set(targetTitle.split(" ").filter(Boolean));
+  const artistTokens = new Set(
+    targetArtists.split(" ").filter((t) => t.length > 1 && !targetTokens.has(t)),
+  );
+  const tokens = normalized.split(" ").filter(Boolean);
+  const filtered = tokens.filter((token, idx) => {
+    if (idx <= 2 && /^\d{1,4}$/u.test(token) && !targetTokens.has(token)) return false;
+    if (artistTokens.has(token)) return false;
+    return true;
+  });
+  return filtered.join(" ");
+}
+
+function titleSimilarity(
+  targetTitle: string,
+  targetArtists: string,
+  rawCandidateTitle: string,
+  candidateTitle: string,
+): number {
+  if (!targetTitle || !candidateTitle) return 0;
+  if (targetTitle === candidateTitle) return 1;
+
+  const stripped = stripDecoratorsAndArtists(rawCandidateTitle, targetArtists, targetTitle);
+  if (stripped === targetTitle) return 0.98;
+
+  const expectedTokens = targetTitle.split(" ").filter(Boolean);
+  const expectedSet = new Set(expectedTokens);
+  const actualTokens = (stripped || candidateTitle).split(" ").filter(Boolean);
+  const actualSet = new Set(actualTokens);
+
+  const matchedExpected = [...expectedSet].filter((t) => actualSet.has(t)).length;
+  const recall = expectedSet.size ? matchedExpected / expectedSet.size : 0;
+  const precision = actualSet.size ? matchedExpected / actualSet.size : 0;
+  const union = new Set([...expectedSet, ...actualSet]).size;
+  const jaccard = union ? matchedExpected / union : 0;
+
+  // Check whole-word phrase containment (not raw substring like "if" inside "shift")
+  const padded = ` ${stripped || candidateTitle} `;
+  const phraseContained = padded.includes(` ${targetTitle} `);
+  const extraTokenCount = Math.max(0, actualSet.size - matchedExpected);
+
+  if (phraseContained && extraTokenCount === 0) return 0.98;
+  if (phraseContained && extraTokenCount <= 2) {
+    // Allow minor album/label words (e.g. "Wingtip 02 Quickpig") without hurting canonical tracks,
+    // while still scoring slightly below exact title matches.
+    return Math.min(0.95, 0.86 + precision * 0.1);
+  }
+  if (phraseContained) {
+    // Extra unrelated words (e.g. "Isn't She Lovely (four tet - Lahaina Noon)" or
+    // "DARRICK BORNE CAN I GET A OUTLAW"): penalize proportionally to low precision.
+    return clamp(recall * 0.45 + precision * 0.55);
+  }
+  return clamp(jaccard * 0.45 + recall * 0.35 + precision * 0.2);
+}
+
+function scoreArtistMatch(
+  targetArtists: string,
+  candidateArtist: string | undefined,
+  candidateArtists: string,
+): number {
+  const coverage = tokenCoverage(targetArtists, candidateArtists);
+  if (!candidateArtist) return coverage;
+  const normCandArtist = normalizeMatchText(candidateArtist);
+  if (!normCandArtist) return coverage;
+  // If candidate explicitly has a completely different primary artist token (e.g. "Darrick Borne" vs "borne"),
+  // check precision on the explicit artist field.
+  const targetTokens = new Set(targetArtists.split(" ").filter((t) => t.length > 1));
+  const candTokens = normCandArtist.split(" ").filter((t) => t.length > 1);
+  if (!candTokens.length || !targetTokens.size) return coverage;
+  const overlap = candTokens.filter((t) => targetTokens.has(t)).length;
+  if (overlap === 0) return coverage * 0.5;
+  return coverage;
 }
 
 function tokenCoverage(expected: string, actual: string): number {
@@ -531,15 +645,122 @@ function durationSimilarity(expected?: number, actual?: number): number {
   return Math.max(0, 1 - (difference - tolerance) / Math.max(35, expected * 0.2));
 }
 
-function unwantedVersionPenalty(expected: string, actual: string): number {
-  const markers = ["live", "cover", "karaoke", "slowed", "sped up", "nightcore"];
-  let penalty = 0;
-  for (const marker of markers) {
-    if (!expected.includes(marker) && actual.includes(marker)) penalty += 0.18;
+function durationPenalty(expected?: number, actual?: number, candidateTitle = ""): number {
+  if (actual === undefined || actual <= 0) return 0;
+  // SoundCloud Go+ 30-second previews / ultra-short teasers: reject unless target itself is short.
+  if (actual <= 45 && (expected === undefined || expected > 60)) {
+    return 0.48;
   }
-  if (!expected.includes("mixed") && /\bmixed\b/u.test(actual)) penalty += 0.12;
-  if (!expected.includes("remix") && /\bremix\b/u.test(actual)) penalty += 0.1;
-  return Math.min(0.45, penalty);
+  if (expected === undefined || expected <= 0) return 0;
+  const diff = Math.abs(expected - actual);
+  const ratio = actual / expected;
+  const isExtendedOrClub = /\b(?:extended|club\s+mix|dub\s+mix)\b/iu.test(candidateTitle);
+  // Severe mismatch: mashup, snippet, preview, or concatenated double-track
+  if (diff >= 35 && (ratio < 0.62 || (!isExtendedOrClub && ratio > 1.55) || ratio > 2.0)) {
+    return 0.42;
+  }
+  if (diff >= 30 && (ratio < 0.75 || (!isExtendedOrClub && ratio > 1.35))) {
+    return 0.22;
+  }
+  return 0;
+}
+
+function unwantedVersionPenalty(context: {
+  rawTarget: string;
+  targetContext: string;
+  targetTitle: string;
+  targetArtists: string;
+  rawCandidateTitle: string;
+  candidateTitle: string;
+  candidateUploader: string;
+  sourcePath: string;
+}): number {
+  const { rawTarget, targetContext, rawCandidateTitle, candidateTitle, sourcePath } = context;
+  let penalty = 0;
+
+  // Hard disqualifying non-canonical markers when not requested in target
+  const hardMarkers: Array<[string, RegExp]> = [
+    ["mashup", /\b(?:mashup|mash\s*up)\b/iu],
+    ["flip", /\bflip\b/iu],
+    ["bootleg", /\bbootleg\b/iu],
+    ["remake", /\bremake\b/iu],
+    ["snippet", /\bsnippet\b/iu],
+    ["preview", /\bpreview\b/iu],
+    ["teaser", /\bteaser\b/iu],
+    ["444 hz", /\b(?:444|432)\s*hz\b/iu],
+    ["karaoke", /\bkaraoke\b/iu],
+    ["nightcore", /\bnightcore\b/iu],
+    ["slowed", /\bslowed\b/iu],
+    ["sped up", /\bsped\s+up\b/iu],
+    ["instrumental", /\binstrumental\b/iu],
+    ["acapella", /\b(?:acapella|a\s+cappella)\b/iu],
+    ["cover", /\bcover\b/iu],
+    ["tribute", /\btribute\b/iu],
+    ["radio rip", /\b(?:radio\s+rip|set\s+rip|mixcut)\b/iu],
+    ["live from", /\b(?:live\s+from|live\s+at|boiler\s+room|essential\s+mix)\b/iu],
+  ];
+  for (const [, pattern] of hardMarkers) {
+    if (
+      !pattern.test(targetContext) &&
+      (pattern.test(candidateTitle) || pattern.test(sourcePath))
+    ) {
+      penalty += 0.4;
+    }
+  }
+
+  // Unexpected edit / re-edit / refix / rework / remix / live when target didn't ask for them
+  const softMarkers: Array<[RegExp, number]> = [
+    [/\b(?:re\s*edit|refix|re\s*fix|rework)\b/iu, 0.35],
+    [/\bedit\b/iu, 0.32],
+    [/\bremix\b/iu, 0.28],
+    [/\blive\b/iu, 0.25],
+    [/\bmixed\b/iu, 0.18],
+  ];
+  const targetAllowsEditOrRemix = /\b(?:edit|re\s*edit|remix|mix|version|vip|dub)\b/iu.test(
+    targetContext,
+  );
+  for (const [pattern, weight] of softMarkers) {
+    if (pattern.source.includes("edit") && targetAllowsEditOrRemix) continue;
+    if (!pattern.test(targetContext) && pattern.test(candidateTitle)) {
+      penalty += weight;
+    }
+  }
+
+  // Mashup separator (" x " or " vs " or " // ") in raw candidate title when absent in target
+  const hasMashupX = /\s+x\s+/iu.test(rawCandidateTitle) && !/\s+x\s+/iu.test(rawTarget);
+  const hasMashupVs = /\s+vs\.?\s+/iu.test(rawCandidateTitle) && !/\s+vs\.?\s+/iu.test(rawTarget);
+  const hasMashupSlash = /\s*\/\/\s*/u.test(rawCandidateTitle) && !/\s*\/\/\s*/u.test(rawTarget);
+  // Allow simple "Artist1 x Artist2 - Title" when target has multiple artists (comma/ampersand)
+  const targetHasMultiArtists = /[,&]/u.test(rawTarget);
+  const xIsBeforeDash = /^[^-]+\s+x\s+[^-]+\s*[-–—]/iu.test(rawCandidateTitle);
+  if ((hasMashupX && !(targetHasMultiArtists && xIsBeforeDash)) || hasMashupVs || hasMashupSlash) {
+    penalty += 0.35;
+  }
+
+  return Math.min(0.9, penalty);
+}
+
+function compilationPathPenalty(
+  targetContext: string,
+  candidateTitle: string,
+  sourcePath: string,
+): number {
+  const combined = `${candidateTitle} ${sourcePath}`;
+  const mixSeries = [
+    /\bdj\s*kicks\b/iu,
+    /\bministry\s+of\s+sound\b/iu,
+    /\bthe\s+(?:\d{4}\s+)?annual\b/iu,
+    /\bcor\s+mix\b/iu,
+    /\bfabriclive\b/iu,
+    /\blive\s+from\b/iu,
+    /\bplayed\s+by\b/iu,
+  ];
+  for (const pattern of mixSeries) {
+    if (!pattern.test(targetContext) && pattern.test(combined)) {
+      return 0.16;
+    }
+  }
+  return 0;
 }
 
 function metadataArguments(metadata: AudioMetadata, extension: string): string[] {
