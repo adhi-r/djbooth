@@ -40,6 +40,9 @@ export type SyncManifestTrack = {
   fileSize: number;
   sha256: string;
   anlzFiles: Array<"DAT" | "EXT" | "2EX">;
+  anlzHashes: Partial<Record<"DAT" | "EXT" | "2EX", string>>;
+  hasAnalysisJson: boolean;
+  analysisJsonSha256?: string;
   cues: SyncTrackCue[];
   tags: SyncTrackTag[];
 };
@@ -207,6 +210,23 @@ export async function startSyncServer(options: StartSyncServerOptions): Promise<
   const shaCache = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
   const audioByContentId = new Map<string, { path: string; size: number }>();
   const anlzByContentId = new Map<string, Record<"DAT" | "EXT" | "2EX", string | undefined>>();
+  const analysisJsonByContentId = new Map<string, string>();
+
+  async function cachedSha256(
+    filePath: string,
+  ): Promise<{ mtimeMs: number; size: number; sha256: string }> {
+    const info = await stat(filePath);
+    let cached = shaCache.get(filePath);
+    if (!cached || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
+      cached = {
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        sha256: await hashFileSha256(filePath),
+      };
+      shaCache.set(filePath, cached);
+    }
+    return cached;
+  }
 
   async function buildManifest(requestedPlaylistIds?: Set<string> | null): Promise<SyncManifest> {
     const db = new MasterDatabase({ path: dbPath, readonly: true });
@@ -269,6 +289,24 @@ export async function startSyncServer(options: StartSyncServerOptions): Promise<
           const anlz = resolveAnlzPathsForTrack(db, r.FolderPath, r.AnalysisDataPath);
           anlzByContentId.set(cid, anlz);
 
+          const anlzHashes: Partial<Record<"DAT" | "EXT" | "2EX", string>> = {};
+          for (const ext of ANLZ_EXTS) {
+            const p = anlz[ext];
+            if (p && existsSync(p)) {
+              anlzHashes[ext] = (await cachedSha256(p)).sha256;
+            }
+          }
+
+          const siblingAnalysisJson = join(
+            `${r.FolderPath.slice(0, r.FolderPath.length - extname(r.FolderPath).length)}.rekordbox`,
+            "analysis.json",
+          );
+          let analysisJsonSha256: string | undefined;
+          if (existsSync(siblingAnalysisJson)) {
+            analysisJsonByContentId.set(cid, siblingAnalysisJson);
+            analysisJsonSha256 = (await cachedSha256(siblingAnalysisJson)).sha256;
+          }
+
           const cues = db
             .selectRawRows<{
               Kind: number;
@@ -317,6 +355,9 @@ export async function startSyncServer(options: StartSyncServerOptions): Promise<
             fileSize: info.size,
             sha256: cached.sha256,
             anlzFiles: ANLZ_EXTS.filter((ext) => Boolean(anlz[ext])),
+            anlzHashes,
+            hasAnalysisJson: Boolean(analysisJsonSha256),
+            ...(analysisJsonSha256 ? { analysisJsonSha256 } : {}),
             cues,
             tags,
           });
@@ -423,6 +464,27 @@ export async function startSyncServer(options: StartSyncServerOptions): Promise<
         return;
       }
 
+      const analysisJsonMatch = /^\/anlz\/([^/]+)\/analysis\.json$/u.exec(url.pathname);
+      if (analysisJsonMatch && req.method === "GET") {
+        const cid = decodeURIComponent(analysisJsonMatch[1]!);
+        if (!analysisJsonByContentId.has(cid)) await buildManifest();
+        const filePath = analysisJsonByContentId.get(cid);
+        if (!filePath || !existsSync(filePath)) {
+          sendJson(res, 404, { error: "analysis.json not found" });
+          return;
+        }
+        const data = await readFile(filePath);
+        const sha256 = createHash("sha256").update(data).digest("hex");
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": String(data.length),
+          "X-Content-SHA256": sha256,
+          ETag: `"${sha256}"`,
+        });
+        res.end(data);
+        return;
+      }
+
       const anlzMatch = /^\/anlz\/([^/]+)\/(DAT|EXT|2EX)$/u.exec(url.pathname);
       if (anlzMatch && req.method === "GET") {
         const cid = decodeURIComponent(anlzMatch[1]!);
@@ -434,9 +496,12 @@ export async function startSyncServer(options: StartSyncServerOptions): Promise<
           return;
         }
         const data = await readFile(filePath);
+        const sha256 = createHash("sha256").update(data).digest("hex");
         res.writeHead(200, {
           "Content-Type": "application/octet-stream",
           "Content-Length": String(data.length),
+          "X-Content-SHA256": sha256,
+          ETag: `"${sha256}"`,
         });
         res.end(data);
         return;
