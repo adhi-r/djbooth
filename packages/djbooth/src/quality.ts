@@ -135,6 +135,9 @@ export type LoudnessCategory =
 
 export type TrackLoudnessRow = {
   content_id: string;
+  file_path?: string;
+  file_size?: number;
+  file_mtime_ms?: number;
   integrated_lufs: number | null;
   true_peak_dbtp: number | null;
   range_lu: number | null;
@@ -517,9 +520,7 @@ export class LibraryQuality {
 
   getLoudnessMap(): Map<string, TrackLoudnessRow> {
     if (!this.db.hasTable("djbooth_track_loudness")) return new Map();
-    const rows = this.db.selectRawRows<TrackLoudnessRow>(
-      "SELECT content_id, integrated_lufs, true_peak_dbtp, range_lu, error FROM djbooth_track_loudness",
-    );
+    const rows = this.db.selectRawRows<TrackLoudnessRow>("SELECT * FROM djbooth_track_loudness");
     return new Map(rows.map((row) => [row.content_id, row]));
   }
 
@@ -1034,6 +1035,35 @@ export async function resolveDbPath(path: string | undefined): Promise<string> {
   return realpath(path);
 }
 
+async function measureLoudness(path: string) {
+  const { stderr } = await execFileAsync(
+    "ffmpeg",
+    [
+      "-nostdin",
+      "-nostats",
+      "-hide_banner",
+      "-xerror",
+      "-i",
+      path,
+      "-map",
+      "0:a:0",
+      "-af",
+      "ebur128=peak=true:framelog=verbose",
+      "-f",
+      "null",
+      "-",
+    ],
+    { timeout: 120_000 },
+  );
+  const summary = stderr.split("Summary:").at(-1)!;
+  const integrated = Number(/\bI:\s+([-\d.]+) LUFS/u.exec(summary)?.[1]);
+  const peak = Number(/Peak:\s+([-\d.]+) dBFS/u.exec(summary)?.[1]);
+  const range = Number(/LRA:\s+([-\d.]+) LU/u.exec(summary)?.[1]);
+  if (![integrated, peak, range].every(Number.isFinite))
+    throw new Error("Incomplete EBU R128 summary");
+  return { integrated, peak, range };
+}
+
 /**
  * Scan tracks in master.db with ffprobe (cached by file size + mtime), infer provenance,
  * persist into `djbooth_track_quality`, and backfill BitRate/SampleRate/BitDepth on djmdContent.
@@ -1044,8 +1074,17 @@ export async function scanLibraryQuality(
     playlist?: string;
     force?: boolean;
     prober?: AudioProber;
+    onProgress?: (line: string) => void;
   } = {},
 ) {
+  const report = (phase: string, current: number, total: number) => {
+    try {
+      options.onProgress?.(`${phase} ${current}/${total}`);
+    } catch {
+      // A closed progress stream must not interrupt the scan.
+    }
+  };
+  report("Open library", 0, 1);
   const canonical = await resolveDbPath(options.path);
   const prober = options.prober ?? probeAudioFile;
 
@@ -1053,9 +1092,11 @@ export async function scanLibraryQuality(
   const readDb = new MasterDatabase({ path: canonical, readonly: true });
   let tracks: ContentRecord[];
   let existingMap: Map<string, TrackQualityRow>;
+  let loudness = new Map<string, TrackLoudnessRow>();
   try {
     tracks = selectTracks(readDb, options.playlist);
     existingMap = new LibraryQuality(readDb).getExistingMap();
+    if (options.playlist) loudness = new LibraryQuality(readDb).getLoudnessMap();
   } finally {
     readDb.close();
   }
@@ -1071,6 +1112,8 @@ export async function scanLibraryQuality(
     backfill: { bitRate: number | null; sampleRate: number | null; bitDepth: number | null };
   };
 
+  let inspected = 0;
+  report("Inspect audio", 0, tracks.length);
   const pendingWrites = await mapConcurrent(
     tracks,
     PROBE_CONCURRENCY,
@@ -1168,6 +1211,7 @@ export async function scanLibraryQuality(
         checked_at: now,
       };
 
+      report("Inspect audio", ++inspected, tracks.length);
       return {
         row,
         backfill: {
@@ -1179,6 +1223,40 @@ export async function scanLibraryQuality(
     },
   );
 
+  // Decode only the selected playlist. A library-wide metadata scan stays inexpensive.
+  const targets = options.playlist
+    ? pendingWrites.filter(({ row }) => {
+        if (!row.file_path || row.file_size === null || row.file_mtime_ms === null) return false;
+        const previous = loudness.get(row.content_id);
+        return (
+          options.force ||
+          !previous ||
+          previous.error ||
+          previous.integrated_lufs == null ||
+          previous.file_path !== row.file_path ||
+          previous.file_size !== row.file_size ||
+          previous.file_mtime_ms !== row.file_mtime_ms
+        );
+      })
+    : [];
+  let measured = 0;
+  if (targets.length) report("Measure loudness", 0, targets.length);
+  const measurements = await mapConcurrent(targets, 4, async ({ row }) => {
+    try {
+      const result = await measureLoudness(row.file_path!);
+      const current = await stat(row.file_path!);
+      if (current.size !== row.file_size || Math.round(current.mtimeMs) !== row.file_mtime_ms)
+        return null;
+      return { row, ...result };
+    } catch {
+      // Keep the last good measurement and retry this file on the next scan.
+      return null;
+    } finally {
+      report("Measure loudness", ++measured, targets.length);
+    }
+  });
+  const successful = measurements.filter((item) => item !== null);
+
   // Phase 2: write all results in one locked transaction
   const lock = await acquireCueWriteLock(canonical);
   try {
@@ -1187,13 +1265,70 @@ export async function scanLibraryQuality(
       db.executeSql("BEGIN IMMEDIATE");
       const quality = new LibraryQuality(db);
       quality.initialize();
+      if (options.playlist) {
+        const current = new Map(
+          selectTracks(db, options.playlist).map((track) => [track.id, track.folderPath]),
+        );
+        if (tracks.some((track) => current.get(track.id) !== track.folderPath))
+          throw new Error("Playlist changed during measurement; rerun scan");
+      }
       for (const item of pendingWrites) {
         quality.upsertRow(item.row, item.backfill);
       }
+      if (successful.length) {
+        db.executeSql(`CREATE TABLE IF NOT EXISTS djbooth_track_loudness (
+          content_id TEXT PRIMARY KEY, file_path TEXT NOT NULL, file_size INTEGER NOT NULL,
+          file_mtime_ms REAL NOT NULL, integrated_lufs REAL, true_peak_dbtp REAL, range_lu REAL,
+          error TEXT, checked_at TEXT NOT NULL)`);
+        const columns = new Set(
+          db
+            .selectRawRows<{ name: string }>("PRAGMA table_info(djbooth_track_loudness)")
+            .map((c) => c.name),
+        );
+        // Earlier playlist imports stored only the measurements and measured_at.
+        for (const [name, type] of Object.entries({
+          file_path: "TEXT",
+          file_size: "INTEGER",
+          file_mtime_ms: "REAL",
+        })) {
+          if (!columns.has(name))
+            db.executeSql(`ALTER TABLE djbooth_track_loudness ADD COLUMN ${name} ${type}`);
+        }
+        const timestamp = columns.has("measured_at") ? "measured_at" : "checked_at";
+        if (!columns.has(timestamp))
+          db.executeSql("ALTER TABLE djbooth_track_loudness ADD COLUMN checked_at TEXT");
+        for (const { row, integrated, peak, range } of successful) {
+          db.executeSql(
+            `INSERT INTO djbooth_track_loudness
+            (content_id, file_path, file_size, file_mtime_ms, integrated_lufs, true_peak_dbtp, range_lu, error, ${timestamp})
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?) ON CONFLICT(content_id) DO UPDATE SET
+            file_path=excluded.file_path, file_size=excluded.file_size, file_mtime_ms=excluded.file_mtime_ms,
+            integrated_lufs=excluded.integrated_lufs, true_peak_dbtp=excluded.true_peak_dbtp,
+            range_lu=excluded.range_lu, error=NULL, ${timestamp}=excluded.${timestamp}`,
+            [
+              row.content_id,
+              row.file_path,
+              row.file_size,
+              row.file_mtime_ms,
+              integrated,
+              peak,
+              range,
+              now,
+            ],
+          );
+        }
+      }
       db.executeSql("COMMIT");
       const summary = quality.evaluate(options.playlist ? { playlist: options.playlist } : {});
+      report("Scan complete", tracks.length, tracks.length);
       return {
         scannedTracks: tracks.length,
+        ...(options.playlist
+          ? {
+              loudnessMeasured: successful.length,
+              loudnessFailed: targets.length - successful.length,
+            }
+          : {}),
         probed,
         cached,
         missingFiles: missing,
@@ -1338,13 +1473,17 @@ export const qualityCli = Cli.create("quality", {
 
 qualityCli.command("scan", {
   description:
-    "Probe library audio files with ffprobe, record quality tiers and acquisition provenance, and backfill bitrate/sample rate.",
+    "Probe audio quality and provenance, backfill bitrate/sample rate, and measure uncached loudness for playlist scans.",
   options: pathOptions.extend({
     playlist: z.string().optional().describe("Limit scan to one playlist ID, name, or path"),
     force: z.boolean().default(false).describe("Re-probe files even when size and mtime match"),
+    progress: z.enum(["auto", "always", "never"]).default("auto").describe("Progress on stderr"),
   }),
   run: ({ options }) =>
     scanLibraryQuality({
+      ...(options.progress === "always" || (options.progress === "auto" && process.stderr.isTTY)
+        ? { onProgress: (line: string) => process.stderr.write(`${line}\n`) }
+        : {}),
       ...(options.path ? { path: options.path } : {}),
       ...(options.playlist ? { playlist: options.playlist } : {}),
       force: options.force,
@@ -1414,6 +1553,38 @@ qualityCli.command("record", {
       ...(options.purchaseUrl ? { purchaseUrl: options.purchaseUrl } : {}),
       ...(options.note ? { note: options.note } : {}),
     }),
+});
+
+qualityCli.command("replace-bandcamp", {
+  description:
+    "Copy and analyze a purchased FLAC for one exact content ID. Verify alignment first (duration tolerance 2s).",
+  args: z.object({
+    contentId: z.string().min(1),
+    file: z.string().min(1).describe("Local FLAC path"),
+  }),
+  options: pathOptions.extend({
+    url: z.string().describe("Public HTTPS Bandcamp /track/ URL without query or fragment"),
+    cueOffsetMs: z.coerce
+      .number()
+      .int()
+      .default(0)
+      .describe(
+        "Milliseconds added to all cues and loop ends; negative moves earlier, clamped at zero",
+      ),
+    progress: z.enum(["auto", "always", "never"]).default("auto").describe("Progress on stderr"),
+  }),
+  async run({ args, options }) {
+    const { replaceBandcampTrack } = await import("./quality-upgrade.js");
+    return replaceBandcampTrack({
+      ...args,
+      url: options.url,
+      cueOffsetMs: options.cueOffsetMs,
+      ...(options.path ? { path: options.path } : {}),
+      ...(options.progress === "always" || (options.progress === "auto" && process.stderr.isTTY)
+        ? { onProgress: (line: string) => process.stderr.write(`${line}\n`) }
+        : {}),
+    });
+  },
 });
 
 qualityCli.command("upgrade", {

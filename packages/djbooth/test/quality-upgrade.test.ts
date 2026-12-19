@@ -1,16 +1,19 @@
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { MasterDatabase } from "@gakonst/rekordbox/masterdb";
 import { afterEach, expect, test } from "vitest";
 
+import { tagsCli } from "../src/tags.js";
 import { scanLibraryQuality, type AudioProbeResult } from "../src/quality.js";
 import {
   buildSearchQueries,
   matchSoulseekUpgradeCandidate,
   rankUpgradeCandidates,
+  replaceBandcampTrack,
   upgradeLibraryQuality,
   type SoulseekSearchResultLike,
   type SoulseekUpgradeClient,
@@ -106,7 +109,7 @@ test("matches CDJ-native lossless/320k candidates while rejecting remixes, wrong
   expect(buildSearchQueries("Unknown", "ID @ 00:19:30")).toEqual([]);
 });
 
-test("skips custom cues without verifier, shifts custom cues when verifier approves offset, and updates master.db cleanly", async () => {
+async function upgradeFixture() {
   const root = await mkdtemp(join(tmpdir(), "djbooth-upgrade-"));
   roots.push(root);
   const dbPath = join(root, "master.db");
@@ -290,6 +293,123 @@ test("skips custom cues without verifier, shifts custom cues when verifier appro
     );
   };
 
+  return { root, dbPath, audio1, audio2, id1, id2, fakeClient, prober, fakeAnalyzer };
+}
+
+test("Bandcamp offsets shift memory and hot cues, including auto cues and loop ends, in both storage representations", async () => {
+  const { root, dbPath, id2, fakeAnalyzer } = await upgradeFixture();
+  const db = new MasterDatabase({ path: dbPath, readonly: false });
+  db.executeSql(
+    "UPDATE djmdCue SET ContentID = ?, Kind = 0, InMsec = 50, OutMsec = -1 WHERE ID = 'c1'",
+    [id2],
+  );
+  db.commit();
+  db.close();
+  const file = join(root, "purchase.flac");
+  execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "anullsrc=d=200", file]);
+  const result = await replaceBandcampTrack({
+    path: dbPath,
+    contentId: id2,
+    file,
+    url: "https://artist.bandcamp.com/track/custom-cued",
+    analyzer: fakeAnalyzer,
+    cueOffsetMs: -154,
+  });
+  expect(result.cueOffsetMs).toBe(-154);
+  const check = new MasterDatabase({ path: dbPath, readonly: true });
+  try {
+    const expected = [
+      { ID: "c1", Kind: 0, InMsec: 0, InFrame: 0, OutMsec: -1, Comment: "Intro (auto)" },
+      { ID: "c2", Kind: 1, InMsec: 19846, InFrame: 2976, OutMsec: 29846, OutFrame: 4476 },
+    ];
+    expect(
+      check.selectRawRows("SELECT * FROM djmdCue WHERE ContentID = ? ORDER BY ID", [id2]),
+    ).toMatchObject(expected);
+    const mirror = check.selectRawRows<{ Cues: string }>(
+      "SELECT Cues FROM contentCue WHERE ContentID = ?",
+      [id2],
+    )[0]!;
+    expect(JSON.parse(mirror.Cues)).toMatchObject(expected);
+  } finally {
+    check.close();
+  }
+});
+
+test("replaces only the requested ID with a purchased FLAC and keeps both kinds of cues and library links", async () => {
+  const { root, dbPath, audio1, audio2, id1, id2, fakeAnalyzer } = await upgradeFixture();
+  await tagsCli.serve(["init", "--path", dbPath], { stdout: () => {} });
+  const db = new MasterDatabase({ path: dbPath, readonly: false });
+  db.addToPlaylist(db.createPlaylist("Test"), id2);
+  db.executeSql(
+    "INSERT INTO djbooth_track_tags VALUES (?, 'sound:bass-heavy', 'accepted', 'fixture')",
+    [id2],
+  );
+  db.executeSql("UPDATE djmdCue SET ContentID = ? WHERE ID = 'c1'", [id2]);
+  db.commit();
+  const links = (database: MasterDatabase) => [
+    database.selectRawRows("SELECT * FROM djmdCue WHERE ContentID = ? ORDER BY ID", [id2]),
+    database.selectRawRows("SELECT * FROM djmdSongPlaylist WHERE ContentID = ?", [id2]),
+    database.selectRawRows("SELECT * FROM djbooth_track_tags WHERE content_id = ?", [id2]),
+  ];
+  const before = links(db);
+  db.close();
+  const originalAnalysis = join(root, "CustomCued.rekordbox");
+  await mkdir(originalAnalysis);
+  await writeFile(join(originalAnalysis, "analysis.json"), "original");
+  const file = join(root, "purchase.flac");
+  const url = "https://artist.bandcamp.com/track/custom-cued";
+  const options = { path: dbPath, contentId: id2, file, url, analyzer: fakeAnalyzer };
+  await expect(replaceBandcampTrack({ ...options, url: `${url}?token=private` })).rejects.toThrow(
+    /public HTTPS/,
+  );
+  await expect(replaceBandcampTrack({ ...options, contentId: "CustomCued" })).rejects.toThrow(
+    /No active content/,
+  );
+  const silence = ["-v", "error", "-y", "-f", "lavfi", "-i"];
+  execFileSync("ffmpeg", [...silence, "anullsrc=d=1", "-f", "wav", file]);
+  await expect(replaceBandcampTrack(options)).rejects.toThrow(/codec/);
+  execFileSync("ffmpeg", [...silence, "anullsrc=d=200", file]);
+  await expect(replaceBandcampTrack({ ...options, contentId: id1 })).rejects.toThrow(
+    /Duration mismatch/,
+  );
+  const result = await replaceBandcampTrack(options);
+  expect(await readFile(result.filePath)).toEqual(await readFile(file));
+  expect(await readFile(audio2, "utf8")).toBe("aac-rip-2");
+  expect(await readFile(join(originalAnalysis, "analysis.json"), "utf8")).toBe("original");
+  const check = new MasterDatabase({ path: dbPath, readonly: true });
+  try {
+    expect(links(check)).toEqual(before);
+    expect(check.selectRawRows("SELECT FolderPath FROM djmdContent WHERE ID = ?", [id1])).toEqual([
+      { FolderPath: audio1 },
+    ]);
+    expect(
+      check.selectRawRows(
+        "SELECT FolderPath, FileType, Commnt, AnalysisDataPath FROM djmdContent WHERE ID = ?",
+        [id2],
+      )[0],
+    ).toMatchObject({
+      FolderPath: result.filePath,
+      FileType: 5,
+      Commnt: expect.stringContaining(`Media source: ${url}`),
+      AnalysisDataPath: expect.stringContaining("ANLZ0000.DAT"),
+    });
+    expect(
+      check.selectRawRows("SELECT * FROM djbooth_track_quality WHERE content_id = ?", [id2])[0],
+    ).toMatchObject({
+      acquisition_source: "bandcamp",
+      source_url: url,
+      purchase_url: url,
+      codec: "flac",
+      quality_tier: "lossless",
+      upgraded_from: expect.stringContaining("streaming"),
+    });
+  } finally {
+    check.close();
+  }
+});
+
+test("skips custom cues without verifier, shifts custom cues when verifier approves offset, and updates master.db cleanly", async () => {
+  const { root, dbPath, audio1, id2, fakeClient, prober, fakeAnalyzer } = await upgradeFixture();
   // Run 1: without verifier, id1 upgrades (failing over from peer_reject to peer_ok), id2 skips due to custom cues
   const run1 = await upgradeLibraryQuality({
     path: dbPath,

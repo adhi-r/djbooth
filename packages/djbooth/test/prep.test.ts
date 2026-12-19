@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { MasterDatabase } from "@gakonst/rekordbox/masterdb";
 import { afterEach, expect, test } from "vitest";
 
-import { prepareTrack, prepCli } from "../src/prep.js";
+import { preparePlaylist, prepareTrack, prepCli } from "../src/prep.js";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -213,8 +213,18 @@ test("batch-preps a nested folder playlist and skips tracks without analysis", a
     applied: true,
     totalTracks: 2,
     tracksUpdated: 1,
-    cuesAdded: 6,
+    cuesAdded: 12,
   });
   expect(result.errors).toHaveLength(1);
   expect(result.errors[0].title).toBe("No grid");
+  const saved = new MasterDatabase({ path, readonly: true });
+  const cues = saved.getContentCues(id);
+  saved.close();
+  expect(cues.filter((cue) => cue.kind === "hot")).toHaveLength(6);
+  expect(cues.filter((cue) => cue.kind === "memory").map((cue) => cue.startSeconds)).toEqual([
+    1.2, 15.6, 30, 76.3, 108.3, 128.3,
+  ]);
+  expect(
+    (await preparePlaylist({ path, playlist: String(playlist.ID), apply: true })).cuesAdded,
+  ).toBe(0);
 });

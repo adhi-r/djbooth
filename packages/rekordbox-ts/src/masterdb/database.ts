@@ -1980,6 +1980,32 @@ export class MasterDatabase {
     this.syncContentCueMirror(content);
   }
 
+  /** Retime all active cues in place after replacing audio, without committing. */
+  shiftContentCues(content: models.DjmdContent, offsetMs: number): void {
+    if (!Number.isSafeInteger(offsetMs)) throw new RangeError("Expected an integer cue offset");
+    this.assertActiveContent(content);
+    const rows = this.activeContentCueRows(content);
+    if (!offsetMs || !rows.length) return;
+    this.assertContentCueMirrorReadable(content);
+    for (const row of rows) {
+      const start = Math.max(0, Number(row.InMsec) + offsetMs);
+      row.set("InMsec", start);
+      row.set("InFrame", Math.floor((start * 3) / 20));
+      if (row.OutMsec != null && row.OutMsec > 0) {
+        const end = Math.max(0, row.OutMsec + offsetMs);
+        row.set("OutMsec", end);
+        row.set("OutFrame", Math.floor((end * 3) / 20));
+      }
+      // Seek hints refer to the previous audio, not the replacement.
+      for (const field of ["InMpegAbs", "InMpegFrame", "OutMpegAbs", "OutMpegFrame", "CueMicrosec"])
+        row.set(field, 0);
+      row.set("InPointSeekInfo", null);
+      row.set("OutPointSeekInfo", null);
+      if (this.hasColumn(row.tableName, "updated_at")) row.set("updated_at", new Date());
+    }
+    this.markContentCuesChanged(content);
+  }
+
   /** Read active memory cues chronologically, followed by Hot Cues in slot order. */
   getContentCues(content: models.DjmdContent | string | number): Array<ContentCuePoint> {
     const contentRow = this.resolve(models.DjmdContent, content);

@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
+import { copyFile, mkdir, rename, rm } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 
 import { analyzeTrackAsync } from "@gakonst/rekordbox/analyzer";
@@ -20,7 +20,9 @@ import {
   selectTracks,
   summarizeQualitySnapshot,
   TIER_RANK,
+  type AudioProbeResult,
   type AudioProber,
+  type ContentRecord,
   type QualityTier,
   type TrackQualityRow,
 } from "./quality.js";
@@ -364,7 +366,11 @@ export function rankUpgradeCandidates(
   return uniquePeers;
 }
 
-function buildUpgradedComment(existingComment: string, slskSource: string): string {
+function buildUpgradedComment(
+  existingComment: string,
+  sourceUrl: string,
+  acquisition: string,
+): string {
   const lines = existingComment
     .split(/\r?\n/u)
     .map((l) => l.trimEnd())
@@ -373,6 +379,7 @@ function buildUpgradedComment(existingComment: string, slskSource: string): stri
   const kept = lines.filter(
     (line) =>
       line !== "[Set Extract]" &&
+      !line.startsWith("Set excerpt:") &&
       !line.startsWith("Acquisition:") &&
       !line.startsWith("Media source:") &&
       !line.startsWith("Quality:") &&
@@ -380,8 +387,8 @@ function buildUpgradedComment(existingComment: string, slskSource: string): stri
   );
 
   if (!kept.includes("[tracks-ts]")) kept.unshift("[tracks-ts]");
-  kept.push("Acquisition: slsk individual");
-  kept.push(`Media source: ${slskSource}`);
+  kept.push(`Acquisition: ${acquisition}`);
+  kept.push(`Media source: ${sourceUrl}`);
   return kept.join("\n");
 }
 
@@ -403,17 +410,14 @@ function upgradedDestinationPath(oldPath: string, newExtension: string): string 
   const oldBase = basename(oldPath, oldExt)
     .replace(/\s*\[set-extract-[^\]]+\]\s*/giu, "")
     .trim();
-  const baseCandidate = join(dir, `${oldBase}${newExtension}`);
-  if (baseCandidate !== oldPath && !existsSync(baseCandidate)) {
-    return baseCandidate;
-  }
-  for (let n = 1; n < 1000; n++) {
-    const candidate = join(dir, `${oldBase} [upgraded-${n}]${newExtension}`);
-    if (candidate !== oldPath && !existsSync(candidate)) {
+  for (let n = 0; n < 1000; n++) {
+    const stem = join(dir, n ? `${oldBase} [upgraded-${n}]` : oldBase);
+    const candidate = `${stem}${newExtension}`;
+    if (candidate !== oldPath && !existsSync(candidate) && !existsSync(`${stem}.rekordbox`)) {
       return candidate;
     }
   }
-  return join(dir, `${oldBase} [upgraded-${Date.now()}]${newExtension}`);
+  throw new Error(`No available upgrade path for '${oldPath}'`);
 }
 
 export type ReplacementVerificationResult =
@@ -450,6 +454,110 @@ export type UpgradeTrackOutcome = {
   reason?: string;
 };
 
+async function analyzeReplacement(audioPath: string, outputDirectory: string) {
+  await analyzeTrackAsync(audioPath, { outputDirectory });
+}
+
+export async function replaceBandcampTrack(options: {
+  path?: string;
+  contentId: string;
+  file: string;
+  url: string;
+  cueOffsetMs?: number;
+  analyzer?: typeof analyzeReplacement;
+  onProgress?: (line: string) => void;
+}) {
+  const cueOffsetMs = options.cueOffsetMs ?? 0;
+  if (!Number.isSafeInteger(cueOffsetMs)) throw new Error("Expected integer cue offset in ms");
+  if (!/^https:\/\/[a-z0-9-]+\.bandcamp\.com\/track\/[a-z0-9_-]+\/?$/iu.test(options.url)) {
+    throw new Error(
+      "Expected a public HTTPS Bandcamp track URL without query parameters or fragments",
+    );
+  }
+  if (extname(options.file).toLowerCase() !== ".flac")
+    throw new Error("Expected a local .flac file");
+  let phase = "Read content 0/3";
+  const report = () => {
+    try {
+      options.onProgress?.(phase);
+    } catch {
+      /* Diagnostic only. */
+    }
+  };
+  report();
+  const canonical = await resolveDbPath(options.path);
+  const db = new MasterDatabase({ path: canonical, readonly: true });
+  let track, existing;
+  try {
+    track = selectTracks(db).find((row) => row.id === options.contentId);
+    if (!track?.folderPath)
+      throw new Error(`No active content with audio for ID '${options.contentId}'`);
+    existing = new LibraryQuality(db).getExistingMap().get(track.id);
+  } finally {
+    db.close();
+  }
+  if (!track.lengthSeconds || track.lengthSeconds <= 0)
+    throw new Error("Missing original duration");
+  const destPath = upgradedDestinationPath(track.folderPath, ".flac");
+  const destAnalysisDir = `${destPath.slice(0, -5)}.rekordbox`;
+  phase = "Copy and verify FLAC 1/3";
+  report();
+  const heartbeat = setInterval(report, 5000);
+  try {
+    await copyFile(options.file, destPath, constants.COPYFILE_EXCL);
+    let probe;
+    let createdDir = false;
+    try {
+      probe = await probeAudioFile(destPath);
+      if (probe?.codec !== "flac" || !probe.isLossless)
+        throw new Error("Expected FLAC audio codec");
+      if (!probe.durationSeconds || Math.abs(probe.durationSeconds - track.lengthSeconds) > 2) {
+        throw new Error(
+          `Duration mismatch (${probe.durationSeconds ?? "unknown"}s vs ${track.lengthSeconds}s)`,
+        );
+      }
+      phase = "Analyze and install 2/3";
+      report();
+      await mkdir(destAnalysisDir);
+      createdDir = true;
+      await (options.analyzer ?? analyzeReplacement)(destPath, destAnalysisDir);
+    } catch (error) {
+      await rm(destPath, { force: true });
+      if (createdDir) await rm(destAnalysisDir, { recursive: true, force: true });
+      throw error;
+    }
+    const measured = classifyQuality(probe);
+    await commitReplacement({
+      canonical,
+      track,
+      existing,
+      currentTier: existing?.quality_tier ?? "unknown",
+      newTitle: parseProvenance(track).isSetExtract ? cleanTrackTitle(track.title) : track.title,
+      destPath,
+      destAnalysisDir,
+      probe,
+      measured,
+      source: "bandcamp",
+      sourceUrl: options.url,
+      cueOffsetMs,
+    });
+    phase = "Replaced 3/3";
+    report();
+    return {
+      contentId: track.id,
+      previousPath: track.folderPath,
+      filePath: destPath,
+      sourceUrl: options.url,
+      cueOffsetMs,
+      codec: probe.codec,
+      durationSeconds: probe.durationSeconds,
+      qualityTier: measured.tier,
+    };
+  } finally {
+    clearInterval(heartbeat);
+  }
+}
+
 export async function upgradeLibraryQuality(options: {
   path?: string;
   playlist?: string;
@@ -470,11 +578,7 @@ export async function upgradeLibraryQuality(options: {
 }) {
   const canonical = await resolveDbPath(options.path);
   const prober = options.prober ?? probeAudioFile;
-  const analyzer =
-    options.analyzer ??
-    (async (audioPath: string, outputDirectory: string) => {
-      await analyzeTrackAsync(audioPath, { outputDirectory });
-    });
+  const analyzer = options.analyzer ?? analyzeReplacement;
   const targetBelow: QualityTier = options.below ?? "lossless";
   const includeExcerpts = options.includeExcerpts ?? true;
   const searchTimeoutMs = (options.searchTimeoutSeconds ?? 6) * 1000;
@@ -781,97 +885,21 @@ export async function upgradeLibraryQuality(options: {
       // Commit to master.db in one atomic locked transaction
       const slskUrl = soulseekSourceUrl(adopted.candidate.username, adopted.candidate.filename);
       const newTitle = isSetExtract ? cleanTrackTitle(track.title) : track.title;
-      const newComment = buildUpgradedComment(track.comment, slskUrl);
-      const upgradedFrom = existing
-        ? summarizeQualitySnapshot(existing)
-        : `${currentTier} (${track.bitRate ? `${track.bitRate}k` : "unknown"})`;
-
-      const lock = await acquireCueWriteLock(canonical);
-      try {
-        const db = new MasterDatabase({ path: canonical, readonly: false });
-        try {
-          const content = db.query(DjmdContent).where({ ID: track.id }).all()[0];
-          if (!content) throw new Error(`Content '${track.id}' disappeared during upgrade`);
-
-          content.set("FolderPath", destPath);
-          content.set("FileNameL", basename(destPath));
-          content.set("Title", newTitle);
-          content.set("FileType", fileTypeForExtension(adopted.candidate.extension));
-          content.set("FileSize", adopted.probe.fileSize);
-          if (adopted.probe.durationSeconds) content.set("Length", adopted.probe.durationSeconds);
-          if (adopted.probe.bitrateKbps) content.set("BitRate", adopted.probe.bitrateKbps);
-          if (adopted.probe.sampleRate) content.set("SampleRate", adopted.probe.sampleRate);
-          if (adopted.probe.bitDepth) content.set("BitDepth", adopted.probe.bitDepth);
-          content.set("Commnt", newComment);
-
-          db.installContentAnalysis(content, destAnalysisDir, { commit: false, replace: true });
-
-          // Clear stale auto-generated cues so prep can realign them to the new master; shift custom cues if verified
-          db.executeSql(
-            "DELETE FROM djmdCue WHERE ContentID = ? AND COALESCE(Comment, '') LIKE '%(auto)'",
-            [track.id],
-          );
-          if (customCues > 0 && adopted.cueOffsetMs !== 0) {
-            db.executeSql(
-              `UPDATE djmdCue
-               SET InMsec = MAX(0, InMsec + ?),
-                   OutMsec = CASE WHEN OutMsec > 0 THEN MAX(0, OutMsec + ?) ELSE OutMsec END
-               WHERE ContentID = ?
-                 AND COALESCE(rb_local_deleted, 0) = 0
-                 AND COALESCE(Comment, '') NOT LIKE '%(auto)'`,
-              [adopted.cueOffsetMs, adopted.cueOffsetMs, track.id],
-            );
-          }
-
-          const baseUpgradeNote =
-            adopted.measured.tier === "lossless"
-              ? "Soulseek lossless container (unverified spectral master; verify or prefer Bandcamp/store for critical hi-fi sets)"
-              : "Upgraded to high-bitrate lossy via Soulseek";
-          const upgradeNote = adopted.verificationNote
-            ? `${baseUpgradeNote}; ${adopted.verificationNote}`
-            : baseUpgradeNote;
-
-          const lq = new LibraryQuality(db);
-          lq.initialize();
-          lq.upsertRow(
-            {
-              content_id: track.id,
-              quality_tier: adopted.measured.tier,
-              quality_score: adopted.measured.score,
-              codec: adopted.probe.codec,
-              container: adopted.probe.container,
-              bitrate_kbps: adopted.probe.bitrateKbps,
-              sample_rate: adopted.probe.sampleRate,
-              bit_depth: adopted.probe.bitDepth,
-              channels: adopted.probe.channels,
-              is_lossless: adopted.probe.isLossless ? 1 : 0,
-              acquisition_source: "soulseek",
-              source_url: slskUrl,
-              set_source: existing?.set_source ?? null,
-              purchase_url: existing?.purchase_url ?? null,
-              upgrade_note: upgradeNote,
-              upgraded_from: upgradedFrom,
-              file_path: destPath,
-              file_size: adopted.probe.fileSize,
-              file_mtime_ms: adopted.probe.fileMtimeMs,
-              checked_at: new Date().toISOString(),
-            },
-            {
-              bitRate: adopted.probe.bitrateKbps,
-              sampleRate: adopted.probe.sampleRate,
-              bitDepth: adopted.probe.bitDepth,
-            },
-          );
-          db.commit();
-        } catch (error) {
-          db.rollback();
-          throw error;
-        } finally {
-          db.close();
-        }
-      } finally {
-        await lock.release();
-      }
+      await commitReplacement({
+        canonical,
+        track,
+        existing,
+        currentTier,
+        newTitle,
+        destPath,
+        destAnalysisDir,
+        probe: adopted.probe,
+        measured: adopted.measured,
+        source: "soulseek",
+        sourceUrl: slskUrl,
+        cueOffsetMs: customCues ? adopted.cueOffsetMs : 0,
+        verificationNote: adopted.verificationNote,
+      });
 
       // Preserve original files by default; delete only when --prune-old is explicitly requested
       if (options.pruneOld) {
@@ -932,4 +960,140 @@ export async function upgradeLibraryQuality(options: {
     clubReadyAfter: afterEval.totals.clubReady,
     outcomes,
   };
+}
+
+async function commitReplacement(adopted: {
+  canonical: string;
+  track: ContentRecord;
+  existing: TrackQualityRow | undefined;
+  currentTier: QualityTier;
+  newTitle: string;
+  destPath: string;
+  destAnalysisDir: string;
+  probe: AudioProbeResult;
+  measured: ReturnType<typeof classifyQuality>;
+  source: "soulseek" | "bandcamp";
+  sourceUrl: string;
+  cueOffsetMs: number;
+  verificationNote?: string | undefined;
+}) {
+  const {
+    canonical,
+    track,
+    existing,
+    currentTier,
+    newTitle,
+    destPath,
+    destAnalysisDir,
+    source,
+    sourceUrl,
+  } = adopted;
+  const newComment = buildUpgradedComment(
+    track.comment,
+    sourceUrl,
+    source === "bandcamp" ? "bandcamp purchase" : "slsk individual",
+  );
+  const upgradedFrom = existing
+    ? summarizeQualitySnapshot(existing)
+    : `${currentTier} (${track.bitRate ? `${track.bitRate}k` : "unknown"})`;
+
+  const lock = await acquireCueWriteLock(canonical);
+  try {
+    const db = new MasterDatabase({ path: canonical, readonly: false });
+    try {
+      const content = db.query(DjmdContent).where({ ID: track.id }).all()[0];
+      if (!content) throw new Error(`Content '${track.id}' disappeared during upgrade`);
+      if (
+        content.FolderPath !== track.folderPath ||
+        (content.Commnt ?? "") !== track.comment ||
+        (content.Title ?? "") !== track.title ||
+        content.rb_local_deleted
+      ) {
+        throw new Error(`Content '${track.id}' changed during upgrade`);
+      }
+
+      content.set("FolderPath", destPath);
+      content.set("FileNameL", basename(destPath));
+      content.set("Title", newTitle);
+      content.set("FileType", fileTypeForExtension(extname(destPath)));
+      content.set("FileSize", adopted.probe.fileSize);
+      if (adopted.probe.durationSeconds) content.set("Length", adopted.probe.durationSeconds);
+      if (adopted.probe.bitrateKbps) content.set("BitRate", adopted.probe.bitrateKbps);
+      if (adopted.probe.sampleRate) content.set("SampleRate", adopted.probe.sampleRate);
+      if (adopted.probe.bitDepth) content.set("BitDepth", adopted.probe.bitDepth);
+      content.set("Commnt", newComment);
+
+      if (source === "bandcamp" && adopted.cueOffsetMs !== 0)
+        db.shiftContentCues(content, adopted.cueOffsetMs);
+      db.installContentAnalysis(content, destAnalysisDir, { commit: false, replace: true });
+
+      // Clear stale auto-generated cues so prep can realign them to the new master; shift custom cues if verified
+      if (source === "soulseek")
+        db.executeSql(
+          "DELETE FROM djmdCue WHERE ContentID = ? AND COALESCE(Comment, '') LIKE '%(auto)'",
+          [track.id],
+        );
+      if (source === "soulseek" && adopted.cueOffsetMs !== 0) {
+        db.executeSql(
+          `UPDATE djmdCue
+               SET InMsec = MAX(0, InMsec + ?),
+                   OutMsec = CASE WHEN OutMsec > 0 THEN MAX(0, OutMsec + ?) ELSE OutMsec END
+               WHERE ContentID = ?
+                 AND COALESCE(rb_local_deleted, 0) = 0
+                 AND COALESCE(Comment, '') NOT LIKE '%(auto)'`,
+          [adopted.cueOffsetMs, adopted.cueOffsetMs, track.id],
+        );
+      }
+
+      const baseUpgradeNote =
+        source === "bandcamp"
+          ? `Purchased Bandcamp FLAC; cue offset ${adopted.cueOffsetMs} ms`
+          : adopted.measured.tier === "lossless"
+            ? "Soulseek lossless container (unverified spectral master; verify or prefer Bandcamp/store for critical hi-fi sets)"
+            : "Upgraded to high-bitrate lossy via Soulseek";
+      const upgradeNote = adopted.verificationNote
+        ? `${baseUpgradeNote}; ${adopted.verificationNote}`
+        : baseUpgradeNote;
+
+      const lq = new LibraryQuality(db);
+      lq.initialize();
+      lq.upsertRow(
+        {
+          content_id: track.id,
+          quality_tier: adopted.measured.tier,
+          quality_score: adopted.measured.score,
+          codec: adopted.probe.codec,
+          container: adopted.probe.container,
+          bitrate_kbps: adopted.probe.bitrateKbps,
+          sample_rate: adopted.probe.sampleRate,
+          bit_depth: adopted.probe.bitDepth,
+          channels: adopted.probe.channels,
+          is_lossless: adopted.probe.isLossless ? 1 : 0,
+          acquisition_source: source,
+          source_url: sourceUrl,
+          set_source: existing?.set_source ?? parseProvenance(track).setSource,
+          purchase_url: source === "bandcamp" ? sourceUrl : (existing?.purchase_url ?? null),
+          upgrade_note: upgradeNote,
+          upgraded_from: upgradedFrom,
+          file_path: destPath,
+          file_size: adopted.probe.fileSize,
+          file_mtime_ms: adopted.probe.fileMtimeMs,
+          checked_at: new Date().toISOString(),
+        },
+        {
+          bitRate: adopted.probe.bitrateKbps,
+          sampleRate: adopted.probe.sampleRate,
+          bitDepth: adopted.probe.bitDepth,
+        },
+      );
+      db.commit();
+    } catch (error) {
+      db.rollback();
+      throw error;
+    } finally {
+      db.close();
+    }
+  } finally {
+    await lock.release();
+  }
 }

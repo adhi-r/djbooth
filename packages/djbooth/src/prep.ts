@@ -52,6 +52,7 @@ function prepareContentRow(
   db: MasterDatabase,
   track: DjmdContent,
   apply: boolean,
+  includeCountdowns = false,
 ): TrackPrepResult {
   const dat = db.readContentAnlzFile(track, "DAT");
   const gridTag = dat?.getTag("PQTZ");
@@ -158,6 +159,53 @@ function prepareContentRow(
       existing.some((saved) => saved.comment === cue.comment),
   );
   const additions = proposed.filter((cue) => !skipped.includes(cue));
+  if (includeCountdowns && downbeats.length >= 4) {
+    const memory = existing.filter((cue) => cue.kind === "memory");
+    let remaining = 10 - memory.length;
+    const markers: number[] = [];
+    const mark = (index: number, label: string, colorTableIndex: number) => {
+      const beat = grid[index];
+      if (!beat || beat.beat !== 1 || beat.time >= duration - 0.5) return;
+      if (markers.some((other) => Math.abs(index - other) < 12)) return;
+      markers.push(index);
+      const comment = `${label} (auto)`;
+      if (
+        remaining <= 0 ||
+        memory.some(
+          (cue) => cue.comment === comment || Math.abs(cue.startSeconds - beat.time) < 0.002,
+        )
+      )
+        return;
+      additions.push({
+        kind: "memory",
+        type: "cue",
+        startSeconds: beat.time,
+        comment,
+        colorTableIndex,
+      });
+      remaining--;
+    };
+    const first = downbeats[0]!;
+    mark(first, "Bar 1 · Cue in", 1);
+    if (drop) {
+      const main = snap(drop.beat);
+      if (main - 64 >= first + 16) mark(main - 64, "-16 bars to Main", 2);
+      mark(main - 32, "-8 bars to Main", 2);
+      mark(main, "Main · 0 bars", 2);
+    }
+    if (returnDrop && breakdown && snap(returnDrop.beat) - 32 >= snap(breakdown.beat) + 12)
+      mark(snap(returnDrop.beat) - 32, "-8 bars to Return", 5);
+    const mix = outro ? snap(outro.beat) : downbeats.length > 24 ? downbeats.at(-17) : undefined;
+    if (mix !== undefined) {
+      const anchor = returnDrop ?? drop;
+      const after = anchor ? snap(anchor.beat) : first;
+      if (mix - 64 >= after + 16) mark(mix - 64, "-16 bars to Mix out", 3);
+      if (mix - 32 >= after + 12) mark(mix - 32, "-8 bars to Mix out", 3);
+      mark(mix, "Mix out · 0 bars", 3);
+    }
+    const end = downbeats.at(-1)! - 32;
+    if (end > first + 32) mark(end, "-8 bars to End", 4);
+  }
   if (apply && additions.length) {
     for (const cue of additions) db.upsertContentCue(track, cue);
   }
@@ -229,7 +277,7 @@ export async function preparePlaylist(options: {
           continue;
         }
         try {
-          results.push(prepareContentRow(db, track, options.apply ?? false));
+          results.push(prepareContentRow(db, track, options.apply ?? false, true));
         } catch (error) {
           errors.push({
             contentId: id,
@@ -266,7 +314,7 @@ export async function preparePlaylist(options: {
 
 export const prepCli = Cli.create("prep", {
   description:
-    "Prepare library-only phrase-based hot cues and a mix-out loop for a track or playlist, preserving existing cues. USB cue export is not yet supported.",
+    "Prepare phrase-based hot cues and a mix-out loop, plus memory countdowns for playlists. Preserve existing cues.",
   args: z.object({
     track: z
       .string()

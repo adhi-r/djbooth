@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +21,42 @@ const roots: string[] = [];
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
+
+test("playlist loudness reuses unchanged files and upgrades legacy measurements", async () => {
+  const root = await mkdtemp(join(tmpdir(), "djbooth-ebur128-"));
+  roots.push(root);
+  const path = join(root, "master.db");
+  const audio = join(root, "tone.wav");
+  const tone = (seconds: number) =>
+    execFileSync("ffmpeg", [
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      `sine=frequency=1000:duration=${seconds}`,
+      audio,
+    ]);
+  tone(2);
+  const db = MasterDatabase.createManaged(path);
+  const id = String(db.addContent(audio, { Title: "Tone" }).ID);
+  db.addToPlaylist(db.createPlaylist("Test"), id);
+  db.executeSql(`CREATE TABLE djbooth_track_loudness (content_id TEXT PRIMARY KEY, integrated_lufs REAL,
+    true_peak_dbtp REAL, range_lu REAL, error TEXT, measured_at TEXT NOT NULL)`);
+  db.commit();
+  db.close();
+  const scan = () => scanLibraryQuality({ path, playlist: "Test" });
+  expect(await scan()).toMatchObject({ loudnessMeasured: 1, loudnessFailed: 0 });
+  const saved = new MasterDatabase({ path, readonly: true });
+  const measurement = new LibraryQuality(saved).getLoudnessMap().get(id);
+  saved.close();
+  expect(measurement?.integrated_lufs).toBeCloseTo(-21, 0);
+  expect(measurement?.true_peak_dbtp).toBeCloseTo(-18, 0);
+  expect(await scan()).toMatchObject({ loudnessMeasured: 0, loudnessFailed: 0 });
+  tone(3);
+  expect(await scan()).toMatchObject({ loudnessMeasured: 1, loudnessFailed: 0 });
+}, 20_000);
 
 test("classifies quality tiers across lossless, high, streaming, low, and set extracts", () => {
   expect(classifyQuality({ codec: "flac", bitrateKbps: 980 })).toEqual({
