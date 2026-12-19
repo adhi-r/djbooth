@@ -9,6 +9,13 @@ import {
 } from '../src/bridge/reference.js'
 
 describe('reference argument construction', () => {
+  it('parallelizes SoundCloud fragments unless explicitly overridden', () => {
+    const url = 'https://soundcloud.com/dkmntl/mix'
+    expect(buildDownloadArgs(url).join(' ')).toContain('--concurrent-fragments 8')
+    expect(buildDownloadArgs(url, { concurrentFragments: 2 }).join(' ')).toContain('--concurrent-fragments 2')
+    expect(buildDownloadArgs('https://example.org/soundcloud.com/mix')).not.toContain('--concurrent-fragments')
+  })
+
   it('makes inspection deterministic and protects URL position', () => {
     expect(
       buildInspectArgs('https://example.com/-video', {

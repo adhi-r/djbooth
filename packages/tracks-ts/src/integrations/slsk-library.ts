@@ -1,5 +1,6 @@
 import { mkdir, stat } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import type {
   BackendAvailability,
@@ -89,6 +90,7 @@ export type SoulseekLibraryAcquirerOptions = {
   credentials?: { username?: string; password?: string };
   environment?: Partial<Pick<NodeJS.ProcessEnv, "SLSK_USERNAME" | "SLSK_PASSWORD">>;
   searchTimeoutMs?: number;
+  searchIntervalMs?: number;
   maxPeerResults?: number;
   maxCandidates?: number;
   transferTimeoutMs?: number;
@@ -124,6 +126,8 @@ export class SoulseekLibraryAcquirer implements TrackAcquirer {
   readonly #client: SoulseekLibraryClient | undefined;
   readonly #credentials: { username: string | undefined; password: string | undefined };
   readonly #searchTimeoutMs: number;
+  readonly #searchIntervalMs: number;
+  #nextSearch = 0;
   readonly #maxPeerResults: number;
   readonly #maxCandidates: number;
   readonly #transferTimeoutMs: number | undefined;
@@ -142,6 +146,8 @@ export class SoulseekLibraryAcquirer implements TrackAcquirer {
       password: options.credentials ? options.credentials.password : environment.SLSK_PASSWORD,
     };
     this.#searchTimeoutMs = positiveInteger(options.searchTimeoutMs, 8_000, "searchTimeoutMs");
+    this.#searchIntervalMs =
+      optionalPositiveInteger(options.searchIntervalMs, "searchIntervalMs") ?? 0;
     this.#maxPeerResults = positiveInteger(options.maxPeerResults, 100, "maxPeerResults");
     this.#maxCandidates = positiveInteger(options.maxCandidates, 200, "maxCandidates");
     this.#transferTimeoutMs = optionalPositiveInteger(
@@ -206,13 +212,17 @@ export class SoulseekLibraryAcquirer implements TrackAcquirer {
     ];
     const responses = (
       await Promise.all(
-        queries.map((searchQuery) =>
-          client.search(searchQuery, {
+        queries.map(async (searchQuery) => {
+          while (this.#nextSearch > performance.now()) {
+            await delay(this.#nextSearch - performance.now(), undefined, { signal: this.#signal });
+          }
+          this.#nextSearch = performance.now() + this.#searchIntervalMs;
+          return client.search(searchQuery, {
             timeout: this.#searchTimeoutMs,
             maxResults: this.#maxPeerResults,
             ...(this.#signal ? { signal: this.#signal } : {}),
-          }),
-        ),
+          });
+        }),
       )
     ).flat();
     const seen = new Set<string>();

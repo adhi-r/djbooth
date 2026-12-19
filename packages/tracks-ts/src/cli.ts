@@ -852,7 +852,7 @@ const setWorkflowOptions = z.object({
     .min(1)
     .max(MAX_ACQUISITION_CONCURRENCY)
     .default(DEFAULT_ACQUISITION_CONCURRENCY)
-    .describe("Parallel independent recording variants; defaults to 3"),
+    .describe("Parallel independent recording variants; defaults to 5"),
   slskQueueTimeoutMs: z
     .number()
     .int()
@@ -867,7 +867,7 @@ const setWorkflowOptions = z.object({
     .min(1)
     .max(MAX_VERIFICATION_CONCURRENCY)
     .default(DEFAULT_VERIFICATION_CONCURRENCY)
-    .describe("Parallel media stat/hash/probe checks; defaults to 8"),
+    .describe("Parallel media stat/hash/probe checks; defaults to 4"),
   spotifyConcurrency: z
     .number()
     .int()
@@ -1164,6 +1164,8 @@ async function runSetWorkflowCommand(
     const acquirers = orderedImportSetAcquirers(context.options.referenceYtdlp, {
       soulseek: () =>
         new SoulseekLibraryAcquirer(soulseek!, {
+          // Space global queries below the server's 34 searches per 220 seconds.
+          searchIntervalMs: 7_200,
           signal: controller.signal,
           environment: {
             SLSK_USERNAME: context.env.SLSK_USERNAME,

@@ -19,6 +19,24 @@ afterEach(async () => {
 });
 
 describe("SoulseekLibraryAcquirer", () => {
+  test("paces distinct query starts across concurrent recordings and alternate credits", async () => {
+    const fake = fakeClient([]);
+    fake.client.state = "connected";
+    const starts: number[] = [];
+    fake.search.mockImplementation(async () => {
+      starts.push(performance.now());
+      return [];
+    });
+    const acquirer = new SoulseekLibraryAcquirer(fake.client, { searchIntervalMs: 25 });
+    await Promise.all([
+      acquirer.search({ artists: ["Artist", "Guest"], title: "Track" }),
+      acquirer.search({ artists: ["Artist"], title: "Other" }),
+    ]);
+    expect(starts).toHaveLength(3);
+    expect(starts[1]! - starts[0]!).toBeGreaterThanOrEqual(23);
+    expect(starts[2]! - starts[1]!).toBeGreaterThanOrEqual(23);
+  });
+
   test("searches primary artist credits and deduplicates shared files across queries", async () => {
     const fake = fakeClient([
       response("peer", [file("Artist - Track.flac", 10_000_000n, { length: 300 })]),

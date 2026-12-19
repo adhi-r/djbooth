@@ -434,8 +434,8 @@ describe("runSetToRekordbox", () => {
       },
       acquire: async (options) => {
         expect(options).toMatchObject({
-          concurrency: 3,
-          verificationConcurrency: 8,
+          concurrency: 5,
+          verificationConcurrency: 4,
           spotifyConcurrency: 8,
         });
         calls.push("acquire");

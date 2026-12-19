@@ -215,11 +215,11 @@ export type AcquisitionVerification = {
 };
 
 /** Default parallelism; callers can request one worker per recording. */
-export const DEFAULT_ACQUISITION_CONCURRENCY = 3;
+export const DEFAULT_ACQUISITION_CONCURRENCY = 5;
 // Workers are bounded by the number of recordings in the plan. Let callers
 // choose concurrency without an additional fixed transfer cap.
 export const MAX_ACQUISITION_CONCURRENCY = Number.MAX_SAFE_INTEGER;
-export const DEFAULT_VERIFICATION_CONCURRENCY = 8;
+export const DEFAULT_VERIFICATION_CONCURRENCY = 4;
 export const MAX_VERIFICATION_CONCURRENCY = Number.MAX_SAFE_INTEGER;
 export const DEFAULT_SPOTIFY_REFRESH_CONCURRENCY = 8;
 export const MAX_SPOTIFY_REFRESH_CONCURRENCY = Number.MAX_SAFE_INTEGER;
@@ -240,9 +240,9 @@ export type AcquireManifestOptions = {
   requireCompletePlan?: boolean;
   dryRun?: boolean;
   continueOnError?: boolean;
-  /** Global limit for independent recording variants, including ambiguity alternatives. Defaults to 3. */
+  /** Global limit for independent recording variants, including ambiguity alternatives. Defaults to 5. */
   concurrency?: number;
-  /** Parallel stat/hash/tag checks. Defaults to 8 and is independent of transfer concurrency. */
+  /** Parallel stat/hash/tag checks. Defaults to 4 and is independent of transfer concurrency. */
   verificationConcurrency?: number;
   /** Parallel Spotify single-track metadata requests. Defaults to 8; Spotify removed its batch endpoint. */
   spotifyConcurrency?: number;

@@ -1897,18 +1897,18 @@ describe("acquireManifest", () => {
         }
 
         expect(downloadCalls).toBe(34);
-        expect(maximumActive).toBe(3);
+        expect(maximumActive).toBe(5);
         expect(result.downloaded).toHaveLength(34);
         expect(result.performance).toMatchObject({
-          concurrency: 3,
-          verificationConcurrency: maintenanceConcurrency ?? 8,
+          concurrency: 5,
+          verificationConcurrency: maintenanceConcurrency ?? 4,
           spotifyConcurrency: maintenanceConcurrency ?? 8,
         });
         expect(result.performance.stages).toContainEqual(
           expect.objectContaining({
             stage: "recordings",
             operations: 34,
-            maxConcurrency: 3,
+            maxConcurrency: 5,
           }),
         );
         expect(result.performance.checkpoints).toMatchObject({ calls: 70 });
