@@ -7,7 +7,7 @@ import type {
   IndividualDownload,
   TrackAcquirer,
 } from "../acquire-manifest.js";
-import { safeFilename } from "../acquisition.js";
+import { normalizeMatchText, safeFilename } from "../acquisition.js";
 import type {
   ScoredYoutubeCandidate,
   YoutubeSearchCandidate,
@@ -201,10 +201,19 @@ export class SoulseekLibraryAcquirer implements TrackAcquirer {
     return search;
   }
 
-  async #search(target: YoutubeTarget): Promise<SoulseekSearchCandidate[]> {
+  retrySearch(target: YoutubeTarget): Promise<SoulseekSearchCandidate[]> {
+    // Broaden discovery only. The original title (including remix credit)
+    // still determines which results qualify for download.
+    const artist = target.artists[0]?.split(/\s+(?:&|x|feat\.?|ft\.?)\s+/iu)[0];
+    const title = target.title.replace(/\s*[([][^)\]]+[)\]]/gu, " ").trim() || target.title;
+    const query = normalizeMatchText([artist, title].join(" "));
+    return this.#search(target, [query || target.title]);
+  }
+
+  async #search(target: YoutubeTarget, alternate?: string[]): Promise<SoulseekSearchCandidate[]> {
     const client = await this.#connectedClient();
     const query = [...target.artists, target.title].join(" ").trim();
-    const queries = [
+    const queries = alternate ?? [
       ...new Set([
         query,
         ...(target.artists.length > 1 ? [[target.artists[0], target.title].join(" ").trim()] : []),
@@ -373,9 +382,17 @@ function mapRemoteFile(target: YoutubeTarget, remote: SoulseekRemoteFile): Souls
     remote.file.filename,
     normalizedExtension(remote.file.extension),
   );
+  const kbps = metadata.bitrateKbps ?? metadata.estimatedBitrateKbps ?? 0;
   return {
     id: source,
     source,
+    sourceTier: metadata.likelyLossless
+      ? "lossless"
+      : kbps >= 320
+        ? "320"
+        : kbps >= 256
+          ? "high"
+          : "streaming",
     title: names.title,
     ...(names.artist ? { artist: names.artist } : {}),
     uploader: remote.username,

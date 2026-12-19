@@ -27,6 +27,7 @@ import type {
 } from "./manifest.js";
 import { parseManifest } from "./manifest.js";
 import { JsonDiskCache, type CacheStats } from "./cache.js";
+import { setMatcher } from "./set-match.js";
 
 export type SpotifyLibraryClient = {
   raw<T = unknown>(
@@ -61,6 +62,7 @@ export type TrackAcquirer = {
   requiresPriorCapabilityFailure?: boolean;
   availability(): Promise<BackendAvailability>;
   search(target: YoutubeTarget): Promise<YoutubeSearchCandidate[]>;
+  retrySearch?(target: YoutubeTarget): Promise<YoutubeSearchCandidate[]>;
   download(
     candidate: ScoredYoutubeCandidate,
     destinationDirectory: string,
@@ -538,6 +540,26 @@ export async function acquireManifest(
         }
       });
     }
+    const matchers = new Map<AcquisitionRecordingVariant, ReturnType<typeof setMatcher>>();
+    const reference = manifest.artifacts.sourceSet;
+    if (
+      reference &&
+      plan.sourceSets?.some(
+        (source) => source.path === reference.path && source.sha256 === reference.sha256,
+      )
+    ) {
+      for (const recording of plan.recordings) {
+        const cue = manifest.entries.find((entry) => entry.order === recording.entryOrder)!.cue;
+        if (
+          cue.startSeconds === undefined ||
+          cue.endSeconds === undefined ||
+          cue.endSeconds - cue.startSeconds < 15
+        )
+          continue;
+        const match = setMatcher(reference.path, cue.startSeconds, cue.endSeconds, options.signal);
+        for (const variant of recording.variants) matchers.set(variant, match);
+      }
+    }
     const localArtifactRejections = new Map<AcquisitionRecordingVariant, string>();
     const unverifiedLocalArtifacts = plan.recordings.flatMap((recording) =>
       recording.variants.filter(
@@ -562,6 +584,7 @@ export async function acquireManifest(
                     temporary: false,
                   },
                   targetForVariant(variant),
+                  matchers.get(variant),
                 );
               } catch (error) {
                 throwIfAcquisitionCancelled(options.signal, error);
@@ -934,6 +957,7 @@ export async function acquireManifest(
                     availableAcquirers,
                     plan.stagingDirectory,
                     minimumScore,
+                    matchers.get(variant),
                     variant.preferredCandidate,
                     variant.preferredCandidatePlacement,
                     options.signal,
@@ -1334,6 +1358,7 @@ async function acquireVariant(
   acquirers: readonly TrackAcquirer[],
   stagingDirectory: string,
   minimumScore: number,
+  match: ReturnType<typeof setMatcher> | undefined,
   preferredCandidate?: YoutubeSearchCandidate & { backend: AcquisitionBackend },
   preferredCandidatePlacement: "first" | "backend-fallback" = "first",
   signal?: AbortSignal,
@@ -1387,7 +1412,7 @@ async function acquireVariant(
       );
       signal?.throwIfAborted();
       validating = true;
-      await validateAcquiredSource(source, target);
+      await validateAcquiredSource(source, target, match);
       signal?.throwIfAborted();
       return { acquirer, candidate: selected, source };
     } catch (error) {
@@ -1408,17 +1433,19 @@ async function acquireVariant(
     const acquired = await acquirePreferred(preferredAcquirer);
     if (acquired) return acquired;
   }
-  const searchAcquirer = async (acquirer: TrackAcquirer, audio = false) => {
+  const searchAcquirer = async (acquirer: TrackAcquirer, alternate = false) => {
     try {
       return {
         ok: true as const,
         candidates: scoreYoutubeCandidates(
           target,
-          await acquirer.search(
-            audio
-              ? { ...target, searchQuery: [...target.artists, target.title, "audio"].join(" ") }
-              : target,
-          ),
+          alternate && acquirer.retrySearch
+            ? await acquirer.retrySearch(target)
+            : await acquirer.search(
+                alternate
+                  ? { ...target, searchQuery: [...target.artists, target.title, "audio"].join(" ") }
+                  : target,
+              ),
         ),
       };
     } catch (error) {
@@ -1452,15 +1479,21 @@ async function acquireVariant(
     if (preferredCandidate && preferredAttempted.has(acquirer)) {
       attempted.add(preferredCandidate.source);
     }
-    for (const stage of ["saved", "search", "audio-search"] as const) {
-      if (stage === "audio-search" && (acquirer.backend !== "ytdlp" || attempted.size > 0))
+    const deferred: ScoredYoutubeCandidate[] = [];
+    for (const stage of ["saved", "search", "retry", "lower-quality"] as const) {
+      if (
+        stage === "retry" &&
+        !acquirer.retrySearch &&
+        (acquirer.backend !== "ytdlp" || attempted.size > 0)
+      )
         continue;
       let candidates = retryCandidates.get(acquirer.backend) ?? [];
-      if (stage !== "saved") {
+      if (stage === "lower-quality") candidates = deferred;
+      else if (stage !== "saved") {
         // Ordinary search often ranks music videos/radio edits ahead of the
         // album recording. Try one bounded audio query without relaxing the
         // identity or duration checks.
-        const search = await (stage === "audio-search"
+        const search = await (stage === "retry"
           ? searchAcquirer(acquirer, true)
           : (searches[index] ?? searchAcquirer(acquirer)));
         signal?.throwIfAborted();
@@ -1494,7 +1527,24 @@ async function acquireVariant(
           );
         continue;
       }
+      if (acquirer.backend === "slsk") {
+        const preference = { lossless: 3, "320": 2, high: 1, streaming: 0 };
+        eligible.sort(
+          (a, b) =>
+            preference[b.sourceTier ?? "streaming"] - preference[a.sourceTier ?? "streaming"],
+        );
+      }
+      let attempts = 0;
       for (const selected of eligible) {
+        if (
+          acquirer.retrySearch &&
+          stage !== "lower-quality" &&
+          selected.sourceTier === "streaming"
+        ) {
+          deferred.push(selected);
+          continue;
+        }
+        if (acquirer.backend === "slsk" && ++attempts > 6) break;
         attempted.add(selected.source);
         // Commit the source identity before network I/O so a killed process or a
         // transient failure can resume without rediscovering the recording.
@@ -1509,7 +1559,7 @@ async function acquireVariant(
           );
           signal?.throwIfAborted();
           validating = true;
-          await validateAcquiredSource(source, target);
+          await validateAcquiredSource(source, target, match);
           signal?.throwIfAborted();
           return {
             acquirer,
@@ -2639,9 +2689,10 @@ function hasWrongDuration(target: YoutubeTarget, candidate: ScoredYoutubeCandida
 async function validateAcquiredSource(
   source: IndividualDownload,
   target: YoutubeTarget,
+  match?: ReturnType<typeof setMatcher>,
 ): Promise<void> {
   try {
-    await verifyAudioFile(
+    const { probe } = await verifyAudioFile(
       source.path,
       target.durationSeconds === undefined
         ? {}
@@ -2650,6 +2701,7 @@ async function validateAcquiredSource(
             durationToleranceSeconds: Math.max(10, target.durationSeconds * 0.035),
           },
     );
+    await match?.(source.path, probe.durationSeconds);
   } catch (error) {
     if (source.temporary !== false) await rm(source.path, { force: true });
     throw error;

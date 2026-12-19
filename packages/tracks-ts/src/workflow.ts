@@ -368,7 +368,7 @@ export async function runSetToRekordbox(
   stages.push(sourceSetStage);
   let sourceSet = allowSourceSetClips ? manifest.artifacts.sourceSet : undefined;
   let sourceSetPrepared = false;
-  const ensureSourceSet = async (): Promise<SourceSetArtifact> => {
+  const ensureSourceSet = async (optional = false): Promise<SourceSetArtifact | undefined> => {
     if (sourceSetPrepared && sourceSet) return sourceSet;
     options.signal?.throwIfAborted();
     options.onProgress?.({
@@ -392,12 +392,24 @@ export async function runSetToRekordbox(
     } else {
       const remoteSource =
         options.sourceSetDownloadUrl ?? automaticSourceSetUrl(manifest, options.source);
-      const cached = await dependencies.cacheSourceSet(
-        remoteSource,
-        join(artifactDirectory, "source"),
-        options.signal,
-        options.referenceYtdlp,
-      );
+      const cached = await dependencies
+        .cacheSourceSet(
+          remoteSource,
+          join(artifactDirectory, "source"),
+          options.signal,
+          options.referenceYtdlp,
+        )
+        .catch((error: unknown) => {
+          options.signal?.throwIfAborted();
+          if (!optional) throw error;
+          options.onProgress?.({
+            stage: "source-set",
+            status: "skipped",
+            message: `Audio comparison unavailable: ${String(error)}`,
+          });
+          return undefined;
+        });
+      if (!cached) return undefined;
       sourceSet = await dependencies.describeSourceSet(cached, manifest);
       if (
         options.sourceSetDownloadUrl &&
@@ -429,11 +441,20 @@ export async function runSetToRekordbox(
     });
     return sourceSet;
   };
-  if (
-    allowSourceSetClips &&
-    (options.wholeSet || options.sourceSet !== undefined || requiresImmediateSourceSet(manifest))
-  ) {
-    await ensureSourceSet();
+  if (allowSourceSetClips) {
+    const required =
+      options.wholeSet ||
+      options.sourceSet ||
+      manifest.entries.some(
+        ({ cue, identity }) =>
+          identity.status === "unidentified" &&
+          cue.startSeconds !== undefined &&
+          cue.endSeconds !== undefined &&
+          cue.endSeconds > cue.startSeconds,
+      );
+    if (required) await ensureSourceSet();
+    else if (canCompareRecordings(manifest, options))
+      await ensureSourceSet(!options.sourceSetDownloadUrl && !sourceSet);
   }
   if (options.wholeSet && sourceSet) {
     if (manifest.entries.length !== 1)
@@ -1085,16 +1106,29 @@ function sourceSetFallbackOrders(
   ].toSorted((left, right) => left - right);
 }
 
-function requiresImmediateSourceSet(manifest: SetManifest): boolean {
-  return manifest.entries.some((entry) => {
-    const completeCue =
-      entry.cue.startSeconds !== undefined &&
-      entry.cue.endSeconds !== undefined &&
-      entry.cue.endSeconds > entry.cue.startSeconds;
-    if (!completeCue) return false;
-    // A previous acquisition failure does not justify downloading the whole
-    // set before retrying its individual recordings.
-    return entry.identity.status === "unidentified";
+function canCompareRecordings(manifest: SetManifest, options: RunSetToRekordboxOptions): boolean {
+  const canCompare =
+    options.acquirers.length > 0 &&
+    Boolean(
+      options.sourceSetDownloadUrl ||
+      manifest.artifacts.sourceSet ||
+      [manifest.source.url, manifest.source.input, options.source].some(
+        (url) => url && isSupportedDownloadUrl(url),
+      ),
+    );
+  return manifest.entries.some(({ cue, acquisition }) => {
+    if (
+      cue.startSeconds === undefined ||
+      cue.endSeconds === undefined ||
+      cue.endSeconds <= cue.startSeconds
+    )
+      return false;
+    return (
+      canCompare &&
+      acquisition.status !== "downloaded" &&
+      acquisition.status !== "skipped" &&
+      cue.endSeconds - cue.startSeconds >= 15
+    );
   });
 }
 

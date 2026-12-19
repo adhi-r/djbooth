@@ -42,6 +42,7 @@ export type YoutubeSearchCandidate = {
   artist?: string;
   uploader?: string;
   durationSeconds?: number;
+  sourceTier?: "lossless" | "320" | "high" | "streaming";
   /** Optional backend-specific quality evidence used only as a bounded tie-break. */
   sourceQualityScore?: number;
 };

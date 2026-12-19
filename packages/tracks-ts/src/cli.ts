@@ -857,7 +857,7 @@ const setWorkflowOptions = z.object({
     .number()
     .int()
     .min(1000)
-    .default(120_000)
+    .default(45_000)
     .describe(
       "Soulseek queue and file-connection wait before trying another peer; does not limit active transfers",
     ),

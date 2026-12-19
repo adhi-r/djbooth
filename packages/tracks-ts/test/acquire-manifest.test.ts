@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 
@@ -14,6 +14,7 @@ import {
 import { acquireManifestLock, readManifest, writeManifestAtomic } from "../src/acquisition.js";
 import { buildAcquisitionPlan } from "../src/generic-acquisition-plan.js";
 import { createManifest, parseManifest, type SetManifest } from "../src/manifest.js";
+import { runProcess } from "../src/process.js";
 
 const audioToolTest = process.platform === "win32" ? test.skip : test;
 
@@ -125,6 +126,79 @@ writeFileSync(output + ".comment", comment);
 }
 
 describe("acquireManifest", () => {
+  audioToolTest(
+    "rejects a different recording, retries before a stream and prefers lossless",
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), "tracks-mix-match-"));
+      try {
+        const state = oneTrackManifest();
+        const path = join(directory, "mix.wav");
+        const generate = async (output: string, seed: number) =>
+          runProcess("ffmpeg", [
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            `anoisesrc=r=8000:d=100:seed=${seed}`,
+            output,
+          ]);
+        await generate(path, 21);
+        state.entries[0]!.cue = { startSeconds: 10, endSeconds: 52 };
+        state.artifacts.sourceSet = {
+          path,
+          url: state.source.input,
+          sha256: createHash("sha256")
+            .update(await readFile(path))
+            .digest("hex"),
+          durationSeconds: 100,
+          codec: "pcm_s16le",
+          bitrate: 128000,
+        };
+        const plan = recordingPlan(directory);
+        plan.sourceSets = [state.artifacts.sourceSet];
+        const seen: string[] = [];
+        const candidate = (id: string, sourceTier: "lossless" | "streaming" | "320") => ({
+          id,
+          source: `slsk://peer/${id}`,
+          sourceTier,
+          title: "Track",
+          artist: "Artist",
+          durationSeconds: 100,
+        });
+        const result = await acquireManifest({
+          state,
+          saveState: async () => {},
+          plan,
+          acquirers: [
+            {
+              backend: "slsk",
+              availability: async () => ({ available: true }),
+              search: async () => [
+                candidate("a-stream", "streaming"),
+                candidate("wrong", "lossless"),
+              ],
+              retrySearch: async () => [candidate("b-mp3", "320"), candidate("right", "lossless")],
+              async download(item, dir) {
+                seen.push(item.id);
+                await mkdir(dir, { recursive: true });
+                const output = join(dir, "track.flac");
+                await generate(output, item.id === "right" ? 21 : 42);
+                return { path: output, source: item.source };
+              },
+            },
+          ],
+        });
+        expect(seen).toEqual(["wrong", "right"]);
+        expect(result.failures).toEqual([]);
+        expect(result.downloaded).toEqual([join(directory, "track.flac")]);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+    15000,
+  );
+
   audioToolTest(
     "converts checkpointed HE-AAC to a separate FLAC artifact without network acquisition",
     async () => {

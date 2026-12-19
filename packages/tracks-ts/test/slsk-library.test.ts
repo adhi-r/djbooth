@@ -132,7 +132,21 @@ describe("SoulseekLibraryAcquirer", () => {
       candidates[3]!.soulseek.qualityScore,
     );
     expect(candidates[3]!.soulseek.likelyLossless).toBe(false);
+    expect(candidates.map((item) => item.sourceTier)).toEqual([
+      "lossless",
+      "320",
+      "lossless",
+      "streaming",
+    ]);
     expect(candidates.every(({ source }) => source.startsWith("slsk://download?"))).toBe(true);
+  });
+
+  test("retries with normalized primary credit and title", async () => {
+    const fake = fakeClient([]);
+    fake.client.state = "connected";
+    const acquirer = new SoulseekLibraryAcquirer(fake.client);
+    await acquirer.retrySearch({ artists: ["Isolée & Guest"], title: "Beau Mot Plage (Remix)" });
+    expect(fake.search.mock.calls[0]?.[0]).toBe("isolee beau mot plage");
   });
 
   test("forwards one cancellation signal through connect, search, and download", async () => {

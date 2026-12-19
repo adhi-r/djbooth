@@ -779,9 +779,10 @@ describe("runSetToRekordbox", () => {
     );
   });
 
-  test.each(["fresh", "previous-failure"])(
-    "%s import caches the remote set only after individual acquisition fails",
+  test.each(["fresh", "previous-failure", "active-provider", "offline-reference"])(
+    "%s import caches the remote set for audio comparison or cue recovery",
     async (initial) => {
+      const compare = initial === "active-provider" || initial === "offline-reference";
       const sourceSetPath = resolve("/tmp/music-ts-workflow/source-set.m4a");
       const sourceSet = {
         url: source,
@@ -833,7 +834,7 @@ describe("runSetToRekordbox", () => {
         async (options: Parameters<RunSetToRekordboxDependencies["acquire"]>[0]) => {
           const pass = acquire.mock.calls.length;
           if (pass === 1) {
-            expect(cacheSourceSet).not.toHaveBeenCalled();
+            expect(cacheSourceSet).toHaveBeenCalledTimes(compare ? 1 : 0);
             expect(options.continueOnError).toBe(true);
             await (options.plan as (manifest: SetManifest) => Promise<unknown>)(failed);
             return {
@@ -868,7 +869,9 @@ describe("runSetToRekordbox", () => {
       const buildPlan = vi.fn(
         async (_manifest: SetManifest, planOptions: BuildAcquisitionPlanOptions) => {
           if (buildPlan.mock.calls.length === 1) {
-            expect(planOptions.allowSourceSetClips).toBeUndefined();
+            expect(planOptions.sourceSetPath).toBe(
+              initial === "active-provider" ? sourceSetPath : undefined,
+            );
             expect(planOptions.retryIndividualRecordings).toBe(true);
           } else {
             expect(planOptions).toMatchObject({
@@ -881,12 +884,15 @@ describe("runSetToRekordbox", () => {
         },
       );
       const cacheSourceSet = vi.fn(async () => ({ path: sourceSetPath, url: source }));
+      if (initial === "offline-reference")
+        cacheSourceSet.mockRejectedValueOnce(new Error("offline"));
       const dependencies: RunSetToRekordboxDependencies = {
         exists: async () => false,
         readManifest: vi.fn(),
         writeManifest: vi.fn(),
         identify: async () => tracklist(),
-        createManifest: () => (initial === "fresh" ? enrichedManifest() : structuredClone(failed)),
+        createManifest: () =>
+          initial === "previous-failure" ? structuredClone(failed) : enrichedManifest(),
         enrichSpotify: vi.fn(),
         cacheSourceSet,
         describeSourceSet: async () => sourceSet,
@@ -901,13 +907,15 @@ describe("runSetToRekordbox", () => {
         manifestPath,
         outputDirectory,
         allowSourceSetClips: true,
-        acquirers: [],
+        acquirers: compare
+          ? [{ backend: "slsk", availability: vi.fn(), search: vi.fn(), download: vi.fn() }]
+          : [],
         dependencies,
       });
 
       expect(acquire).toHaveBeenCalledTimes(2);
       expect(buildPlan).toHaveBeenCalledTimes(2);
-      expect(cacheSourceSet).toHaveBeenCalledOnce();
+      expect(cacheSourceSet).toHaveBeenCalledTimes(initial === "offline-reference" ? 2 : 1);
       expect(cacheSourceSet).toHaveBeenCalledWith(
         source,
         resolve("/tmp/music-ts-workflow/source"),
