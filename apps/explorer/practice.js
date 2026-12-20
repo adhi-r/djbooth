@@ -1,6 +1,6 @@
 // Append muxed keyframe groups on the recording's original timeline. A native
 // MP4 seek otherwise scans the file index and makes several speculative reads.
-function playRecording(video,id,{stream,duration},signal,failed){
+function playRecording(video,id,{stream,duration},signal,failed,wholeGroups){
   const native='/practice-media/'+id
   const mime=`video/mp4; codecs="avc1.${stream?.codec}, mp4a.40.2"`
   if(!stream||!window.MediaSource?.isTypeSupported(mime)){video.src=native;return}
@@ -43,26 +43,33 @@ function playRecording(video,id,{stream,duration},signal,failed){
     read(i,loadingEnd,request.signal)
   }
   async function read(i,last,cancel){
-    for(let attempt=0;attempt<2;attempt++){
+    // A retry returns the same immutable group. Never replay its decoded prefix.
+    let committed=0
+    for(let attempt=0;!cancel.aborted;attempt++){
       const idle=new AbortController()
-      let timer
-      function progress(){clearTimeout(timer);timer=setTimeout(()=>idle.abort(),3000)}
+      let timer,received=0
+      // Give a slow first byte on retry the remaining budget before the UI deadline.
+      function progress(){clearTimeout(timer);timer=setTimeout(()=>idle.abort(),attempt&&!received?6000:3000)}
       try{
         progress()
         const res=await fetch(`/stream/${id}/${stream.version}/${i}-${last}`,{
-          signal:AbortSignal.any([cancel,idle.signal]),priority:'high'})
+          signal:AbortSignal.any([cancel,idle.signal]),priority:'high',cache:attempt?'reload':'default'})
         if(!res.ok)throw Error('Media unavailable')
         // Network chunks can split MP4 boxes. Send the decoder only complete
         // moof/mdat pairs, without waiting for the whole keyframe group.
         const reader=res.body.getReader()
-        let pending=new Uint8Array(),appended=false
+        const batch=[]
+        let pending=new Uint8Array()
         while(!cancel.aborted){
           const {done,value}=await reader.read()
           if(cancel.aborted)return
           if(done)break
+          const chunk=value.subarray(Math.max(0,committed-received))
+          received+=value.length
           progress()
-          const bytes=new Uint8Array(pending.length+value.length)
-          bytes.set(pending);bytes.set(value,pending.length)
+          if(!chunk.length)continue
+          const bytes=new Uint8Array(pending.length+chunk.length)
+          bytes.set(pending);bytes.set(chunk,pending.length)
           const boxes=new DataView(bytes.buffer)
           let end=0
           while(end+8<=bytes.length){
@@ -76,20 +83,44 @@ function playRecording(video,id,{stream,duration},signal,failed){
           }
           pending=bytes.subarray(end)
           if(!end)continue
-          appended=true
+          if(wholeGroups){batch.push(bytes.subarray(0,end));continue}
           buffer.appendBuffer(bytes.subarray(0,end))
           await new Promise(resolve=>buffer.addEventListener('updateend',resolve,{once:true}))
+          committed+=end
         }
         if(cancel.aborted)return
-        if(!appended||pending.length)throw Error('Incomplete segment')
+        if(!received||pending.length||received<committed)throw Error('Incomplete segment')
+        if(batch.length){
+          const bytes=await new Blob(batch).arrayBuffer()
+          if(cancel.aborted)return
+          buffer.appendBuffer(bytes)
+          await new Promise(resolve=>buffer.addEventListener('updateend',resolve,{once:true}))
+          committed+=bytes.byteLength
+        }
         for(let j=i;j<=last;j++)loaded.add(j)
         loading=-1;fill()
         return
       }catch{
         if(cancel.aborted)return
         if(source.readyState!=='open')return fallback()
-        if(attempt){close();failed();return}
-        buffer.abort()
+        if(!attempt||attempt===1&&wholeGroups&&received)continue
+        // Losing the tail of a request isn't a playback failure while the
+        // current frame is usable. Keep the decoder and retry on demand.
+        if(video.seeking||video.readyState<(video.paused?2:3)){close();failed();return}
+        clearTimeout(timer)
+        if(video.paused){
+          await new Promise(resolve=>{
+            function resume(){
+              video.removeEventListener('play',resume)
+              video.removeEventListener('seeking',resume)
+              cancel.removeEventListener('abort',resume)
+              resolve()
+            }
+            video.addEventListener('play',resume)
+            video.addEventListener('seeking',resume)
+            cancel.addEventListener('abort',resume)
+          })
+        }else await new Promise(resolve=>setTimeout(resolve,1000))
       }finally{clearTimeout(timer)}
     }
   }
@@ -513,7 +544,7 @@ function mountPractice(root,sets,esc,studies){
     root.querySelectorAll('#lanes i').forEach(i=>{i.hidden=x<0||x>1;i.style.left=100*x+'%'})
   }
   video.ontimeupdate=tick
-  let frame,selection,recovery,deadline
+  let frame,selection,recovery,deadline,wholeGroups
   const state=$('#mediaState'),retryButton=state.querySelector('button')
   function ready(){
     clearTimeout(deadline);state.hidden=true;retryButton.hidden=true
@@ -548,7 +579,7 @@ function mountPractice(root,sets,esc,studies){
     state.hidden=false;retryButton.hidden=true
     state.querySelector('span').textContent=audioContinues?'Syncing video…':'Loading recording…'
     $('#play').textContent=video.paused?'▶ Play':'Cancel'
-    deadline=setTimeout(failed,10000)
+    deadline=setTimeout(()=>{if(!resumeIfReady())failed()},10000)
   }
   function startVideo(){
     const {signal}=selection
@@ -564,21 +595,49 @@ function mountPractice(root,sets,esc,studies){
   }
   retryButton.onclick=()=>retry(recovery.time,recovery.resume)
   function follow(){if(!video.seeking)tick();frame=requestAnimationFrame(follow)}
-  video.onplay=()=>{if(video.paused)return;stopSolo();if(video.readyState<3)waiting()}
+  video.onplay=()=>{
+    if(video.paused)return
+    if(recovery)return retry(recovery.time,true)
+    stopSolo();if(video.readyState<3)waiting()
+  }
   video.onwaiting=video.onseeking=()=>{
     if(video.seeking||video.readyState<3)waiting()
   }
-  video.oncanplay=()=>{if(video.paused&&!recovery&&!video.seeking)ready()}
-  video.onplaying=video.onseeked=()=>{
+  function resumeIfReady(){
     if(recovery||video.seeking||video.readyState<2)return
     if(!video.paused&&video.readyState<3)return
     clearTimeout(wrapTimer);wrapping=false
     ready();cancelAnimationFrame(frame);if(!video.paused)follow()
+    return true
   }
+  video.oncanplay=video.onloadeddata=video.onplaying=video.onseeked=resumeIfReady
   video.onpause=()=>{stopVoice();cancelAnimationFrame(frame);if(!recovery)$('#play').textContent='▶ Play'}
   video.onratechange=stopVoice
-  video.onerror=e=>data?failed():fail(e)
-  $('#play').onclick=()=>recovery?retry(recovery.time,true):video.paused?startVideo():video.pause()
+  video.onerror=e=>{
+    if(!data)return fail(e)
+    if(!video.error||recovery)return
+    // WebKit can reject a fragmented append even after showing the first frame.
+    // Retry once with a fresh decoder fed complete keyframe groups.
+    if(video.error.code===3&&video.src.startsWith('blob:')&&!wholeGroups){
+      const t=video.currentTime,resume=!video.paused
+      wholeGroups=true;connect();video.currentTime=t
+      if(resume)startVideo()
+    }else failed()
+  }
+  $('#play').onclick=()=>{
+    if(recovery)return retry(recovery.time,true)
+    if(video.paused)return startVideo()
+    video.pause()
+    if(!state.hidden){
+      // Keep a decoded picture paused at the buffer edge. Only a cold seek
+      // needs to be retired and reconnected on the next Play.
+      if(video.seeking||video.readyState<2){
+        recovery={time:video.currentTime,resume:false,direct:false}
+        selection.abort()
+      }
+      ready()
+    }
+  }
   $('#back').onclick=()=>seek(video.currentTime-5)
   $('#forward').onclick=()=>seek(video.currentTime+5)
   $('#speed').onchange=e=>video.playbackRate=parseFloat(e.target.value)
@@ -673,7 +732,7 @@ function mountPractice(root,sets,esc,studies){
     recovery=null;waiting()
     const {signal}=selection
     if(direct)video.src='/practice-media/'+set.id
-    else playRecording(video,set.id,data,signal,failed)
+    else playRecording(video,set.id,data,signal,failed,wholeGroups)
     if(!data.detailed)video.addEventListener('canplay',async()=>{
       try{
         const res=await fetch('/wave/'+set.id,{signal,priority:'low'})
@@ -703,7 +762,7 @@ function mountPractice(root,sets,esc,studies){
   document.addEventListener('visibilitychange',()=>{if(document.hidden)rememberStudy()})
   function open(saved){
     const resume=!saved&&!video.paused&&!video.ended
-    selection?.abort();recovery=null
+    selection?.abort();recovery=null;wholeGroups=false
     cancelAnimationFrame(frame)
     dragging=false
     study=null;clearLoop();rolling=false;root.classList.remove('rolling','opening')
