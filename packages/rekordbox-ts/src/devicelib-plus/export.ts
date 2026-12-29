@@ -169,6 +169,8 @@ export type OneLibraryPlaylistBatchEntry = {
   folderName: string;
   playlistName: string;
   tracks: ReadonlyArray<OneLibraryExportTrack>;
+  /** Zero-based destination of each prior membership in a receipt-verified playlist. */
+  insertion?: { playlistId: number; retainedPositions: readonly number[] };
 };
 
 /** Options for creating or appending multiple playlists in one encrypted OneLibrary transaction. */
@@ -239,9 +241,7 @@ export function writeOneLibraryPlaylistsBatch(
       return options.playlists.map((entry) =>
         appendPlaylist(database, {
           path: options.path,
-          folderName: entry.folderName,
-          playlistName: entry.playlistName,
-          tracks: entry.tracks,
+          ...entry,
           generatedAt,
         }),
       );
@@ -274,7 +274,7 @@ function initialize(database: Database.Database, generatedAt: Date): void {
 
 function appendPlaylist(
   database: Database.Database,
-  options: WriteOneLibraryPlaylistOptions,
+  options: WriteOneLibraryPlaylistOptions & OneLibraryPlaylistBatchEntry,
 ): WriteOneLibraryPlaylistResult {
   const existingPlaylist = database
     .prepare(
@@ -285,7 +285,9 @@ function appendPlaylist(
          AND p.attribute = 0 AND p.name = ?`,
     )
     .get(options.folderName, options.playlistName) as { playlist_id: number } | undefined;
-  if (existingPlaylist)
+  if (options.insertion && existingPlaylist?.playlist_id !== options.insertion.playlistId)
+    throw new Error("OneLibrary playlist does not match sync receipt");
+  if (existingPlaylist && !options.insertion)
     throw new Error(
       `OneLibrary playlist '${options.folderName} / ${options.playlistName}' already exists`,
     );
@@ -303,16 +305,34 @@ function appendPlaylist(
       .run(folderId, sequence, options.folderName);
     folder = { playlist_id: folderId };
   }
-  const playlistId = nextId(database, "playlist", "playlist_id");
-  database
-    .prepare("INSERT INTO playlist VALUES (?, ?, ?, NULL, 0, ?)")
-    .run(
-      playlistId,
-      countChildren(database, folder.playlist_id),
-      options.playlistName,
-      folder.playlist_id,
-    );
+  const playlistId = existingPlaylist?.playlist_id ?? nextId(database, "playlist", "playlist_id");
+  if (!existingPlaylist)
+    database
+      .prepare("INSERT INTO playlist VALUES (?, ?, ?, NULL, 0, ?)")
+      .run(
+        playlistId,
+        countChildren(database, folder.playlist_id),
+        options.playlistName,
+        folder.playlist_id,
+      );
 
+  const prior = database
+    .prepare(
+      "SELECT content_id, sequenceNo FROM playlist_content WHERE playlist_id = ? ORDER BY sequenceNo",
+    )
+    .all(playlistId) as { content_id: number; sequenceNo: number }[];
+  const positions = options.insertion?.retainedPositions ?? [];
+  if (
+    prior.length !== positions.length ||
+    prior.some(
+      (row, i) =>
+        row.sequenceNo !== i + 1 ||
+        positions[i]! <= (positions[i - 1] ?? -1) ||
+        !Number.isInteger(positions[i]) ||
+        positions[i]! >= options.tracks.length,
+    )
+  )
+    throw new Error("Invalid OneLibrary insertion positions");
   const contentIds: number[] = [];
   for (const [index, track] of options.tracks.entries()) {
     const existing = database
@@ -320,10 +340,21 @@ function appendPlaylist(
       .get(track.usbAudioPath) as { content_id: number } | undefined;
     const contentId = existing?.content_id ?? insertContent(database, track, options.generatedAt);
     contentIds.push(contentId);
+    if (index < prior.length) {
+      if (contentId !== prior[index]!.content_id)
+        database
+          .prepare(
+            "UPDATE playlist_content SET content_id = ? WHERE playlist_id = ? AND sequenceNo = ?",
+          )
+          .run(contentId, playlistId, index + 1);
+      continue;
+    }
     database
       .prepare("INSERT INTO playlist_content VALUES (?, ?, ?)")
       .run(playlistId, contentId, index + 1);
   }
+  if (prior.some((row, i) => row.content_id !== contentIds[positions[i]!]))
+    throw new Error("OneLibrary insertion would change existing playlist order");
   database.prepare("UPDATE property SET numberOfContents = (SELECT COUNT(*) FROM content)").run();
   return {
     folderId: folder.playlist_id,

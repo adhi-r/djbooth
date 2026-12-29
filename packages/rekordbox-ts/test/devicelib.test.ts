@@ -474,6 +474,45 @@ describe("master.db to legacy Device Library export", () => {
     connection.close();
   });
 
+  it("inserts into both catalogs without dropping or reordering earlier memberships", async () => {
+    const fixture = exportFixture();
+    mkdirSync(fixture.output);
+    const options = {
+      databasePath: fixture.databasePath,
+      databaseUnlock: false,
+      folderName: "Gigs",
+      targetDirectory: fixture.output,
+    };
+    await syncLegacyDevicePlaylistFolder({ ...options, fresh: true });
+    const root = join(fixture.output, "PIONEER/rekordbox");
+    const pdb = join(root, "export.pdb");
+    const before = inspectLegacyDevicePdb(readFileSync(pdb));
+    const db = new Database(fixture.databasePath);
+    db.exec(`UPDATE djmdSongPlaylist SET TrackNo = 3 WHERE ID = 'membership-2';
+      INSERT INTO djmdSongPlaylist (ID,PlaylistID,ContentID,TrackNo,rb_local_deleted) VALUES ('extra','playlist','2',2,0)`);
+    db.close();
+    expect(await syncLegacyDevicePlaylistFolder(options)).toMatchObject({
+      playlistsChanged: 1,
+      audioFiles: 0,
+    });
+    const after = inspectLegacyDevicePdb(readFileSync(pdb));
+    expect(after.tracks).toEqual(before.tracks);
+    expect(after.playlists[1]).toEqual({ ...before.playlists[1], trackIds: [1, 1, 2] });
+    const one = new DeviceLibraryPlus(join(root, "exportLibrary.db"));
+    expect(one.executeSql("SELECT content_id FROM playlist_content ORDER BY sequenceNo")).toEqual([
+      { content_id: 1 },
+      { content_id: 1 },
+      { content_id: 2 },
+    ]);
+    one.close();
+    expect(await syncLegacyDevicePlaylistFolder(options)).toMatchObject({ changed: false });
+    const edit = new Database(fixture.databasePath);
+    edit.exec("UPDATE djmdSongPlaylist SET TrackNo = 4 WHERE ID = 'extra'");
+    edit.close();
+    await expect(syncLegacyDevicePlaylistFolder(options)).rejects.toThrow("removed or reordered");
+    expect(inspectLegacyDevicePdb(readFileSync(pdb))).toEqual(after);
+  });
+
   it("retires a legacy scoped receipt after its host playlist is deleted", async () => {
     const fixture = exportFixture();
     let connection = new Database(fixture.databasePath);

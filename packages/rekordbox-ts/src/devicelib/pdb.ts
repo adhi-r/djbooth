@@ -377,6 +377,37 @@ export class LegacyDevicePdbWriter {
     return nodeId;
   }
 
+  /** Move existing entries forward in order and fill only the new positions. */
+  insertPlaylistTracks(
+    playlistId: number,
+    positions: readonly number[],
+    tracks: readonly number[],
+  ): void {
+    this.requireMutable();
+    const rows = tableRows(this.data, TABLE.PLAYLIST_ENTRIES)
+      .filter((at) => this.u32(at + 8) === playlistId)
+      .sort((a, b) => this.u32(a) - this.u32(b));
+    if (
+      rows.length !== positions.length ||
+      rows.some(
+        (at, i) =>
+          this.u32(at) !== i + 1 ||
+          positions[i]! <= (positions[i - 1] ?? -1) ||
+          this.u32(at + 4) !== tracks[positions[i]!],
+      )
+    )
+      throw new Error(`Unexpected DeviceSQL membership for ${playlistId}`);
+    for (const [i, at] of rows.entries()) {
+      if (positions[i] === i) continue;
+      this.markTableTouched(TABLE.PLAYLIST_ENTRIES, Math.floor(at / this.pageSize));
+      this.putU32(at, positions[i]! + 1);
+    }
+    const retained = new Set(positions);
+    for (const [index, trackId] of tracks.entries())
+      if (!retained.has(index)) this.addToPlaylist(playlistId, trackId, index + 1);
+    this.playlistEntryCounts.set(playlistId, tracks.length);
+  }
+
   /** Append an ordered track membership to an existing non-folder playlist. */
   addToPlaylist(playlistId: number, trackId: number, entryIndex?: number): void {
     this.requireMutable();

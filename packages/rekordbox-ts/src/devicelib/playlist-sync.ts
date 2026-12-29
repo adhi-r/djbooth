@@ -63,7 +63,7 @@ type PlaylistSyncMarker = {
   importedHistories?: LegacyDeviceHistoryReceipt[];
 };
 
-type HydratedPlaylistSyncMarker = PlaylistSyncMarker & {
+type HydratedPlaylistSyncMarker = Omit<PlaylistSyncMarker, "records"> & {
   schemaVersion: 3;
   mediaId: string;
   generationId: string;
@@ -609,24 +609,25 @@ export async function syncLegacyDevicePlaylistFolder(
       if (!tracks.length) throw new Error(`Playlist '${summary.name}' contains no tracks`);
       const contentIds = tracks.map(({ contentId }) => contentId);
       const prior = priorByPlaylistId.get(summary.id);
+      const retainedPositions: number[] = [];
       if (prior) {
         verifyPriorRecord(original, prior);
+        // Match occurrences in order, including repeated tracks. Only insertions are safe.
+        for (const [index, id] of contentIds.entries()) {
+          if (id === prior.contentIds[retainedPositions.length]) retainedPositions.push(index);
+        }
+        if (retainedPositions.length !== prior.contentIds.length)
+          throw new Error(`Host playlist '${summary.name}' removed or reordered existing tracks`);
       }
-      return { summary, tracks, contentIds, prior };
+      return { summary, tracks, contentIds, prior, retainedPositions };
     });
-    const priorRecords = selected
-      .map(({ prior }) => prior)
-      .filter((prior): prior is PlaylistSyncRecord => Boolean(prior));
+    const priorRecords = selected.map(({ prior }) => prior).filter((prior) => prior !== undefined);
     if (priorRecords.length) {
       verifyPriorOneLibraryBatch(oneLibraryPath, priorRecords);
     }
-    for (const { summary, contentIds, prior } of selected) {
-      if (prior && JSON.stringify(prior.contentIds) !== JSON.stringify(contentIds))
-        throw new Error(
-          `Host playlist '${summary.name}' changed after its scoped USB receipt; rebuild with --fresh`,
-        );
-    }
-    const pending = selected.filter(({ prior }) => !prior);
+    const pending = selected.filter(
+      ({ prior, tracks }) => prior?.trackIds.length !== tracks.length,
+    );
     emitPlaylistFolderProgress(options.onProgress, {
       phase: "plan",
       current: selected.length - pending.length,
@@ -655,16 +656,15 @@ export async function syncLegacyDevicePlaylistFolder(
     );
     if (existingFolder && !existingFolder.folder)
       throw new Error(`USB root item '${options.folderName}' exists but is not a folder`);
-    for (const { summary } of pending)
-      if (
-        existingFolder &&
-        original.playlists.some(
-          (playlist) => playlist.parentId === existingFolder.id && playlist.name === summary.name,
-        )
-      )
+    for (const { summary, prior } of pending) {
+      const matches = original.playlists.filter(
+        (playlist) => playlist.parentId === existingFolder?.id && playlist.name === summary.name,
+      );
+      if (prior ? matches.length !== 1 || matches[0]!.id !== prior.usbPlaylistId : matches.length)
         throw new Error(
           `USB playlist '${options.folderName} / ${summary.name}' exists without a scoped sync receipt`,
         );
+    }
 
     const writer = new LegacyDevicePdbWriter(originalPdb);
     if (original.histories.length) writer.clearHistories();
@@ -810,9 +810,14 @@ export async function syncLegacyDevicePlaylistFolder(
             oneLibraryTrack(content, track, audio.size, media.usbAudioPath, media.usbAnalysisPath),
           );
         }
-        const usbPlaylistId = writer.createPlaylist(item.summary.name, { parentId: usbFolderId });
-        for (const [index, trackId] of trackIds.entries())
-          writer.addToPlaylist(usbPlaylistId, trackId, index + 1);
+        const usbPlaylistId =
+          item.prior?.usbPlaylistId ??
+          writer.createPlaylist(item.summary.name, { parentId: usbFolderId });
+        if (item.prior)
+          writer.insertPlaylistTracks(usbPlaylistId, item.retainedPositions, trackIds);
+        else
+          for (const [index, trackId] of trackIds.entries())
+            writer.addToPlaylist(usbPlaylistId, trackId, index + 1);
         prepared.push({ item, trackIds, oneLibraryTracks, usbPlaylistId });
       }
 
@@ -820,8 +825,16 @@ export async function syncLegacyDevicePlaylistFolder(
       const nextInspection = inspectLegacyDevicePdb(nextPdb);
       if (nextInspection.histories.length)
         throw new Error("Filtered USB sync failed to consume imported CDJ histories");
+      const updated = new Map(prepared.map((item) => [item.usbPlaylistId, item.trackIds]));
       for (const item of prepared)
-        verifyAppend(original, nextInspection, usbFolderId, item.usbPlaylistId, item.trackIds);
+        verifyAppend(
+          original,
+          nextInspection,
+          usbFolderId,
+          item.usbPlaylistId,
+          item.trackIds,
+          updated,
+        );
       const stagedPdb = join(stagingRoot, EXPORT_PDB);
       await mkdir(dirname(stagedPdb), { recursive: true });
       await writeFile(stagedPdb, nextPdb);
@@ -843,12 +856,18 @@ export async function syncLegacyDevicePlaylistFolder(
           folderName: options.folderName,
           playlistName: item.item.summary.name,
           tracks: item.oneLibraryTracks,
+          insertion: item.item.prior
+            ? {
+                playlistId: item.item.prior.oneLibraryPlaylistId!,
+                retainedPositions: item.item.retainedPositions,
+              }
+            : undefined,
         })),
       });
       const stagedOneLibrary = join(stagingRoot, ONE_LIBRARY_DB);
       await mkdir(dirname(stagedOneLibrary), { recursive: true });
       await copyFile(localOneLibrary, stagedOneLibrary);
-      const nextRecords = [...marker.records];
+      const nextRecords = marker.records.filter((record) => !updated.has(record.usbPlaylistId));
       for (const [index, item] of prepared.entries()) {
         const oneLibrary = oneLibraryResults[index]!;
         nextRecords.push({
@@ -1093,7 +1112,7 @@ function playlistFolderResult(input: {
     playlistId: summary.id,
     playlistName: summary.name,
     tracks: tracks.length,
-    changed: !prior,
+    changed: prior?.trackIds.length !== tracks.length,
   }));
   const playlistsChanged = playlists.filter(({ changed }) => changed).length;
   const uniqueTracksAdded = input.uniqueTracksAdded ?? 0;
@@ -1164,6 +1183,7 @@ function verifyAppend(
   folderId: number,
   playlistId: number,
   trackIds: readonly number[],
+  updated: ReadonlyMap<number, readonly number[]> = new Map(),
 ): void {
   const afterTracksById = new Map(after.tracks.map((track) => [track.id, track]));
   for (const track of before.tracks) {
@@ -1174,7 +1194,8 @@ function verifyAppend(
   const afterPlaylistsById = new Map(after.playlists.map((playlist) => [playlist.id, playlist]));
   for (const playlist of before.playlists) {
     const current = afterPlaylistsById.get(playlist.id);
-    if (!current || JSON.stringify(current) !== JSON.stringify(playlist))
+    const expected = { ...playlist, trackIds: updated.get(playlist.id) ?? playlist.trackIds };
+    if (!current || JSON.stringify(current) !== JSON.stringify(expected))
       throw new Error(`Existing USB playlist ${String(playlist.id)} changed during scoped sync`);
   }
   const folder = afterPlaylistsById.get(folderId);
